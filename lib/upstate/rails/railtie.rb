@@ -34,7 +34,12 @@ module Upstate
         next if ENV["UPSTATE_HEALTH_TOKEN"].to_s.empty?
 
         Upstate::Rails.subscribe!
-        at_exit { Upstate::Rails.rollup.flush! unless Upstate::Rails.flush_disabled? }
+        at_exit do
+          unless Upstate::Rails.flush_disabled?
+            Upstate::Rails.rollup.flush!
+            Upstate::Rails.job_rollup.flush!
+          end
+        end
       end
 
       # Defined only; nothing runs until someone invokes the task.

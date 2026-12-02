@@ -21,7 +21,7 @@ class HealthTest < Minitest::Test
   def test_response_shape
     status, body = Upstate::Rails::Health.call
     assert_equal 200, status
-    assert_equal %i[schema version reporter process rails ruby booted_at database active_record_pool puma jobs cache actions].sort, body.keys.sort
+    assert_equal %i[schema version reporter process rails ruby booted_at database active_record_pool puma jobs cache actions job_runs].sort, body.keys.sort
     assert_equal 1, body[:schema]
     assert_equal ::Rails.version, body[:rails][:version]
     assert_equal "test", body[:rails][:environment]
@@ -34,6 +34,7 @@ class HealthTest < Minitest::Test
     assert_equal "none", body[:jobs][:adapter]
     assert_nil body[:cache]
     assert_equal [], body[:actions]
+    assert_equal [], body[:job_runs]
     refute body.key?(:solid_queue)
   end
 

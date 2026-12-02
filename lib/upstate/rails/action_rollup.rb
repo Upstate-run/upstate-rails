@@ -4,8 +4,9 @@ require "fileutils"
 
 module Upstate
   module Rails
-    # Per-process, thread-safe, bounded rollup of controller actions per minute.
-    # Stores only: name, count, error count, duration buckets, db ms, total ms.
+    # Per-process, thread-safe, bounded rollup of controller actions (or, with `kind: :jobs`, of
+    # job runs) per minute. Stores only: name, count, error count, duration buckets, db ms,
+    # total ms.
     class ActionRollup
       # Upper bounds in ms, inclusive; the 12th bucket is +inf.
       BUCKETS_MS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000].freeze
@@ -17,9 +18,10 @@ module Upstate
         BUCKETS_MS.index { |upper| ms <= upper } || BUCKETS_MS.size
       end
 
-      def initialize(clock: -> { Time.now }, dir: ActionStore.dir)
+      def initialize(clock: -> { Time.now }, dir: ActionStore.dir, kind: :actions)
         @clock = clock
         @dir = dir
+        @kind = kind
         @mutex = Mutex.new
         reset!
       end
@@ -91,7 +93,8 @@ module Upstate
         return if force && @flushed_through == latest
 
         payload = closed.to_h { |m| [m, top(@minutes[m])] }
-        ActionStore.write(Process.pid, payload, dir: @dir)
+        names = closed.to_h { |m| [m, @minutes[m].size] }
+        ActionStore.write(Process.pid, payload, dir: @dir, kind: @kind, names: names)
         @flushed_through = latest
         @last_flush = now.to_f
       end

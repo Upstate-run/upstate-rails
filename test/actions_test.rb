@@ -72,13 +72,30 @@ class ActionsTest < Minitest::Test
     refute_includes JSON.generate(closed), "secret"
   end
 
-  def test_only_top_10_by_total_time_per_minute
-    15.times { |i| rollup.record("C#a#{i}", (i + 1) * 10.0, 0, false) }
+  def test_only_top_25_by_total_time_per_minute
+    30.times { |i| rollup.record("C#a#{i}", (i + 1) * 10.0, 0, false) }
     @now += 60
     names = rollup.snapshot_closed.values.first.keys
-    assert_equal 10, names.size
-    assert_includes names, "C#a14"
+    assert_equal 25, names.size
+    assert_includes names, "C#a29"
     refute_includes names, "C#a0"
+  end
+
+  def test_merged_reports_how_many_names_the_cut_left_out
+    minute = T0.to_i / 60 - 1
+    items = (1..30).to_h { |i| ["C#a#{i}", entry(total: i * 1.0)] }
+    pid_file(Process.pid, {minute.to_s => items})
+
+    merged = Store.merged(now: T0, dir: @dir)
+    assert_equal 25, merged.first[:items].size
+    assert_equal 5, merged.first[:dropped]
+    assert_equal "C#a30", merged.first[:items].first[:name]
+  end
+
+  def test_merged_dropped_is_zero_when_everything_fits
+    minute = T0.to_i / 60 - 1
+    pid_file(Process.pid, {minute.to_s => {"A#x" => entry}})
+    assert_equal 0, Store.merged(now: T0, dir: @dir).first[:dropped]
   end
 
   def test_memory_is_bounded

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- Report job runs: a new `job_runs` section with the same per-minute shape as `actions`, built from ActiveJob's `perform.active_job` notification. Each minute lists, per job class, the runs finished (`count`), how many raised (`errors`) and run-time `duration_buckets`. Upstate attributes the runs to the version of the container that executed them, so a deploy can be compared job by job. Class names only: never arguments, queue names, job ids or exception details. It covers ActiveJob jobs run in the same container that serves `/upstate/health` (for example Solid Queue inside Puma, or GoodJob in async mode); a native Sidekiq worker emits no ActiveJob event and a job-only container that nothing reads is not reported. Kept in per-process files like `actions` (`jobs-<pid>.json` in the same temporary directory), at most 200 class names per minute.
+- Report the top 25 actions per minute (was 10), and for both `actions` and `job_runs` a `dropped` count per minute: how many further names the cut left out (a lower bound when several processes serve). Servers that predate this keep the first 10 actions per minute and ignore the new fields. Each of `actions` and `job_runs` is also kept to 32 KB of JSON, dropping the oldest minutes first, so a host with several containers stays inside the observer's 256 KiB observation limit.
+
 ## 0.7.0
 
 - Report the reporter's name and version, and this process's resident memory (`rss_bytes`, Linux only, otherwise `null`) and Ruby GC counters (`process.gc`). Counts and sizes only. They describe the one Puma worker that answered the request; workers are not merged.

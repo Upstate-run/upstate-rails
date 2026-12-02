@@ -36,7 +36,8 @@ module Upstate
           process: section { Sections.process },
           jobs: jobs,
           cache: @read_only ? nil : section { Sections.cache },
-          actions: @read_only ? nil : section { actions }
+          actions: @read_only ? nil : section { actions },
+          job_runs: @read_only ? nil : section { job_runs }
         }
         body[:solid_queue] = solid_queue if solid_queue
         recurring = @read_only ? nil : section { Recurring.call(now: @now) }
@@ -60,7 +61,33 @@ module Upstate
 
       def actions
         Upstate::Rails.rollup.flush!
-        ActionStore.merged(now: @now).map { |m| {minute: m[:minute].iso8601, items: m[:items]} }
+        budget(ActionStore.merged(now: @now).map { |m| {minute: m[:minute].iso8601, items: m[:items], dropped: m[:dropped]} })
+      end
+
+      # Runs of ActiveJob jobs this container executed, per class and minute. No database time.
+      def job_runs
+        Upstate::Rails.job_rollup.flush!
+        budget(ActionStore.merged(now: @now, kind: :jobs).map do |m|
+          {minute: m[:minute].iso8601, items: m[:items].map { |i| i.except(:db_ms) }, dropped: m[:dropped]}
+        end)
+      end
+
+      # The observer sends every container's body in one observation of at most 256 KiB and drops
+      # whole reports when it is over, so each rollup section keeps the newest minutes that fit in
+      # this many bytes of JSON. Older minutes were already sent by earlier polls.
+      SECTION_BUDGET_BYTES = 32_768
+
+      def budget(minutes, limit = SECTION_BUDGET_BYTES)
+        kept = []
+        bytes = 0
+        minutes.reverse_each do |minute|
+          size = JSON.generate(minute).bytesize
+          break if !kept.empty? && bytes + size > limit
+
+          kept.unshift(minute)
+          bytes += size
+        end
+        kept
       end
 
       def queue_progress

@@ -27,6 +27,13 @@ module Upstate
         @rollup ||= ActionRollup.new
       end
 
+      # The per-process job-run rollup (ActiveJob `perform.active_job`). Replaceable in tests.
+      attr_writer :job_rollup
+
+      def job_rollup
+        @job_rollup ||= ActionRollup.new(kind: :jobs)
+      end
+
       # `rake upstate:verify` turns the exit-time flush off so the check writes nothing.
       def disable_flush!
         @flush_disabled = true
@@ -43,14 +50,34 @@ module Upstate
         @subscriber = ActiveSupport::Notifications.subscribe("process_action.action_controller") do |event|
           record_event(event)
         end
+        @job_subscriber = ActiveSupport::Notifications.subscribe("perform.active_job") do |event|
+          record_job_event(event)
+        end
       end
 
       def unsubscribe!
         ActiveSupport::Notifications.unsubscribe(@subscriber) if @subscriber
+        ActiveSupport::Notifications.unsubscribe(@job_subscriber) if @job_subscriber
         @subscriber = nil
+        @job_subscriber = nil
       end
 
       private
+
+      # One run of an ActiveJob job, by the VM that executed it. Never raises into the job. Only
+      # the job class, the duration and whether `perform` raised are kept; arguments, queue names,
+      # job ids and exception details are not read. Jobs that are not ActiveJob (a native Sidekiq
+      # worker) emit no such event and are not counted.
+      def record_job_event(event)
+        payload = event.payload
+        name = payload[:job]&.class&.name
+        return if name.nil? || name.empty?
+
+        error = !payload[:exception].nil? || !payload[:exception_object].nil?
+        job_rollup.record(name, event.duration, 0, error)
+      rescue StandardError
+        nil
+      end
 
       # Never raises into the request. Only the controller#action name, timings and an
       # error flag are kept; params, paths, SQL and exception details are not read.
