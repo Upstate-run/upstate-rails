@@ -61,6 +61,15 @@ module Upstate
         end
       end
 
+      # Like snapshot_closed, but each minute also carries how many distinct names it held, so a
+      # caller can say how many the top cut left out: {minute => {items: {...}, total: n}}.
+      def closed_minutes(now = @clock.call)
+        current = now.to_i / 60
+        @mutex.synchronize do
+          @minutes.select { |m, _| m < current }.transform_values { |names| {items: top(names), total: names.size} }
+        end
+      end
+
       private
 
       def reset!

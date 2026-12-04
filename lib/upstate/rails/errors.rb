@@ -1,0 +1,183 @@
+# frozen_string_literal: true
+
+module Upstate
+  module Rails
+    # Captures unhandled errors (requests and jobs) and hands scrubbed items to the Reporter.
+    # Nothing here raises into the app, and nothing runs unless `config.upstate.errors` is on.
+    module Errors
+      MAX_CONTEXT_BYTES = 2048
+
+      class Subscriber
+        # ActiveSupport::ErrorReporter subscriber. Unhandled errors always count; handled ones
+        # only when reported with severity :error.
+        def report(error, handled:, severity:, context:, source: nil, **)
+          return if handled && severity.to_s != "error"
+
+          kind = source.to_s.include?("job") ? "job" : (Upstate::Rails.config.role == "web" ? "request" : "job")
+          Errors.capture(error, kind: kind)
+        rescue StandardError
+          nil
+        end
+      end
+
+      # Rack middleware: sees exceptions the app raises before ShowExceptions turns them into a
+      # response, records them and re-raises untouched.
+      class Middleware
+        def initialize(app)
+          @app = app
+        end
+
+        def call(env)
+          @app.call(env)
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          Errors.capture(e, kind: "request", env: env) if Errors.enabled?
+          raise
+        end
+      end
+
+      @seen = ObjectSpace::WeakMap.new
+      @mutex = Mutex.new
+
+      class << self
+        def enabled?
+          !Upstate::Rails.verifying? && Upstate::Rails.config.errors? && !ENV["UPSTATE_HEALTH_TOKEN"].to_s.empty?
+        end
+
+        # Installs the subscribers once. Called after initialization when reporting is on.
+        def install!
+          return if @installed || !enabled?
+
+          @installed = true
+          ::Rails.error.subscribe(Subscriber.new) if ::Rails.respond_to?(:error)
+          %w[enqueue_retry retry_stopped discard].each do |name|
+            ActiveSupport::Notifications.subscribe("#{name}.active_job") do |event|
+              payload = event.payload
+              capture(payload[:error], kind: "job", job: payload[:job]) if payload[:error]
+            rescue StandardError
+              nil
+            end
+          end
+          # Queue wait is measured when the job starts, not when it fails.
+          ActiveSupport::Notifications.subscribe("perform_start.active_job") do |event|
+            note_start(event.payload[:job])
+          rescue StandardError
+            nil
+          end
+          ActiveSupport::Notifications.subscribe("perform.active_job") do |event|
+            payload = event.payload
+            error = payload[:exception_object]
+            capture(error, kind: "job", job: payload[:job]) if error
+            # A forked worker inherits no thread: (re)start it from the job path.
+            Reporter.instance.start if Upstate::Rails.config.role != "web"
+          rescue StandardError
+            nil
+          end
+        end
+
+        # Returns true when an item was queued. Never raises.
+        def capture(error, kind:, env: nil, job: nil)
+          return false unless enabled? && error.is_a?(Exception)
+          return false if ignored?(error)
+          return false if Reporter.instance.paused?
+          return false unless first_sighting?(error)
+
+          Reporter.instance.enqueue(build(error, kind, env, job))
+        rescue StandardError
+          false
+        end
+
+        def ignored?(error)
+          names = Array(Upstate::Rails.config.ignore_exceptions).map(&:to_s)
+          return true if names.include?(error.class.name)
+
+          status = ActionDispatch::ExceptionWrapper.status_code_for_exception(error.class.name)
+          status < 500
+        rescue StandardError
+          false
+        end
+
+        def build(error, kind, env, job)
+          item = {
+            "kind" => kind,
+            "class" => Scrubber.short(error.class.name || "Exception"),
+            "message" => Scrubber.message(error.message),
+            "at" => Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "frames" => Scrubber.frames(error)
+          }
+          context = job ? job_context(job) : request_context(env, error)
+          context = trim_context(context)
+          item["context"] = context unless context.empty?
+          item
+        end
+
+        def request_context(env, error)
+          return {} unless env
+
+          request = ActionDispatch::Request.new(env)
+          ctx = {}
+          route = env["action_dispatch.route_uri_pattern"]
+          ctx["route"] = Scrubber.short(route.sub("(.:format)", "")) if route.is_a?(String)
+          ctx["method"] = request.request_method.to_s[0, 10]
+          ctx["status"] = ActionDispatch::ExceptionWrapper.status_code_for_exception(error.class.name)
+          ua = Scrubber.user_agent_class(env["HTTP_USER_AGENT"])
+          ctx["user_agent_class"] = ua if ua
+          instance = env["action_controller.instance"]
+          if instance
+            ctx["controller_action"] = Scrubber.short("#{instance.class.name}##{instance.action_name}")
+          end
+          rid = env["action_dispatch.request_id"].to_s
+          ctx["request_id"] = rid[0, 64] if rid.match?(/\A[\w\-]{1,64}\z/)
+          ctx
+        rescue StandardError
+          {}
+        end
+
+        # Job context: the job class as `worker`, and how long it waited. Never arguments, queue
+        # names or job ids.
+        def job_context(job)
+          ctx = {}
+          worker = Scrubber.job_name(job.class.name)
+          ctx["worker"] = worker if worker
+          waited = job.instance_variable_get(:@upstate_queue_wait_ms)
+          ctx["queue_wait_ms"] = waited if waited.is_a?(Integer)
+          ctx
+        rescue StandardError
+          {}
+        end
+
+        # Records how long a job waited, once, when it starts executing.
+        def note_start(job)
+          return unless job && job.respond_to?(:enqueued_at) && job.enqueued_at
+
+          at = job.enqueued_at
+          # Rails 7.1 gives an ISO 8601 string, Rails 8 a Time.
+          at = Time.iso8601(at) if at.is_a?(String)
+          waited = ((Time.now.utc - at) * 1000).round
+          job.instance_variable_set(:@upstate_queue_wait_ms, waited) if waited >= 0
+        rescue StandardError
+          nil
+        end
+
+        def trim_context(ctx)
+          ctx = ctx.reject { |_, v| v.nil? }
+          ctx.delete("request_id") while JSON.generate(ctx).bytesize > MAX_CONTEXT_BYTES && ctx.key?("request_id")
+          JSON.generate(ctx).bytesize > MAX_CONTEXT_BYTES ? {} : ctx
+        end
+
+        # The same exception object is seen by the middleware, the job notifications and the
+        # Rails.error subscriber; report it once, from whichever sees it first.
+        def first_sighting?(error)
+          @mutex.synchronize do
+            return false if @seen.key?(error)
+
+            @seen[error] = true
+          end
+        end
+
+        def reset_for_tests!
+          @seen = ObjectSpace::WeakMap.new
+        end
+      end
+    end
+  end
+end

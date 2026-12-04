@@ -3,6 +3,16 @@
 module Upstate
   module Rails
     class Railtie < ::Rails::Railtie
+      # config.upstate.errors = true (or UPSTATE_ERRORS=1) turns the error reporter on.
+      config.upstate = Upstate::Rails.config
+
+      # Always in the stack (one boolean check per request when reporting is off), because the
+      # setting may be assigned after this initializer runs. Inside ShowExceptions, so it sees
+      # the raw exception.
+      initializer "upstate_rails.errors_middleware", before: :build_middleware_stack do |app|
+        app.config.middleware.insert_after ActionDispatch::DebugExceptions, Upstate::Rails::Errors::Middleware
+      end
+
       # Prepended (not appended) so a catch-all route in the host app cannot shadow it.
       initializer "upstate_rails.routes" do |app|
         app.routes.prepend do
@@ -40,6 +50,16 @@ module Upstate
             Upstate::Rails.job_rollup.flush!
           end
         end
+      end
+
+      # The error reporter. Installs nothing and starts no thread unless it is switched on.
+      config.after_initialize do
+        next unless Upstate::Rails::Errors.enabled?
+
+        Upstate::Rails::Errors.install!
+        reporter = Upstate::Rails::Reporter.instance
+        reporter.start if Upstate::Rails.config.role != "web"
+        at_exit { reporter.flush_at_exit unless Upstate::Rails.flush_disabled? }
       end
 
       # Defined only; nothing runs until someone invokes the task.

@@ -32,7 +32,7 @@ class VerifyTest < Minitest::Test
     assert_equal "disabled", check[:status]
     assert_match "UPSTATE_HEALTH_TOKEN", check[:action]
     refute r[:token][:present]
-    assert_equal 1, r[:checks].size
+    assert_equal %w[configured error\ reporting], r[:checks].map { |c| c[:name] }
   end
 
   def test_blank_token_is_disabled
@@ -42,7 +42,7 @@ class VerifyTest < Minitest::Test
   def test_configured_token_authorizes_and_answers
     r = report(TOKEN)
     assert r[:ok], r.inspect
-    assert_equal %w[configured authorization health\ response], r[:checks].map { |c| c[:name] }
+    assert_equal %w[configured authorization health\ response error\ reporting], r[:checks].map { |c| c[:name] }
     assert_equal Upstate::Rails::VERSION, r[:reporter][:version]
     assert_equal ::Rails.version, r[:runtime][:rails]
   end
@@ -72,7 +72,7 @@ class VerifyTest < Minitest::Test
       (bearer == "Bearer #{TOKEN}") ? [503, {}, ['{"schema":1}']] : [401, {}, [""]]
     end
     r = with_env("UPSTATE_HEALTH_TOKEN" => TOKEN) { Upstate::Rails::Verify.call(endpoint: down) }
-    check = r[:checks].last
+    check = r[:checks].reject { |c| c[:name] == "error reporting" }.last
     assert_equal "failed", check[:status]
     assert_match "database", check[:detail]
   end
@@ -91,7 +91,7 @@ class VerifyTest < Minitest::Test
 
   def test_reports_the_application_version_not_the_gem_version
     with_env("APP_VERSION" => "app-9") do
-      detail = report(TOKEN)[:checks].last[:detail]
+      detail = report(TOKEN)[:checks].reject { |c| c[:name] == "error reporting" }.last[:detail]
       assert_match 'application version "app-9"', detail
       refute_match "reporter version", detail
     end
@@ -134,7 +134,7 @@ class VerifyTest < Minitest::Test
   def test_oversized_token_names_the_byte_limit
     r = report("é" * 200) # 200 characters, 400 bytes
     refute r[:ok]
-    check = r[:checks].last
+    check = r[:checks].reject { |c| c[:name] == "error reporting" }.last
     assert_match "400 bytes", check[:detail]
     assert_match "256", check[:detail]
     refute_match "route", check[:action].to_s
@@ -174,4 +174,53 @@ class VerifyTest < Minitest::Test
     end
   end
 
+end
+
+class VerifyErrorReportingTest < Minitest::Test
+  def check(env, token: "tok")
+    with_env(env.merge("UPSTATE_HEALTH_TOKEN" => token)) do
+      Upstate::Rails::Verify.call(endpoint: ->(_) { [200, {}, [JSON.generate(schema: 1, version: "v")]] }, environment: "production")[:checks].find { |c| c[:name] == "error reporting" }
+    end
+  end
+
+  def teardown
+    Upstate::Rails.config.errors = nil
+    Upstate::Rails.config.instance_variable_set(:@url, nil)
+  end
+
+  def test_off_is_a_note_that_names_both_switches
+    result = check({"UPSTATE_ERRORS" => nil})
+    assert_equal "note", result[:status]
+    assert_match "Both switches must be on", result[:detail]
+  end
+
+  def test_on_is_ok_and_says_nothing_was_sent
+    result = check({"UPSTATE_ERRORS" => "1", "UPSTATE_URL" => nil})
+    assert_equal "ok", result[:status]
+    assert_match "upstate.cloud", result[:detail]
+    assert_match "Nothing was sent by this check", result[:detail]
+    refute_includes result[:detail], "tok"
+  end
+
+  def test_on_without_a_token_fails
+    assert_equal "failed", check({"UPSTATE_ERRORS" => "1"}, token: "")[:status]
+  end
+
+  def test_bad_url_fails
+    assert_equal "failed", check({"UPSTATE_ERRORS" => "1", "UPSTATE_URL" => "not a url"})[:status]
+  end
+
+  def test_check_starts_no_thread_and_queues_nothing
+    before = Thread.list.size
+    check({"UPSTATE_ERRORS" => "1"})
+    assert_equal before, Thread.list.size
+    assert_equal 0, Upstate::Rails::Reporter.instance.queue_size
+  end
+
+  def test_verifying_switches_capture_off_even_when_enabled
+    with_env("UPSTATE_ERRORS" => "1", "UPSTATE_HEALTH_TOKEN" => "tok") do
+      assert Upstate::Rails::Errors.enabled?
+      Upstate::Rails.stub(:verifying?, true) { refute Upstate::Rails::Errors.enabled? }
+    end
+  end
 end

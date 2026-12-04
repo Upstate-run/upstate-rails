@@ -31,10 +31,11 @@ module Upstate
       def call
         # The railtie registers an exit-time rollup flush when a token is set; a check must
         # write nothing, so switch it off for this process.
-        Upstate::Rails.disable_flush!
+        Upstate::Rails.verifying!
         token = ENV["UPSTATE_HEALTH_TOKEN"].to_s
         checks = [configured_check(token)]
         checks.concat(endpoint_checks(token)) unless token.empty?
+        checks << error_reporting_check(token)
         {
           reporter: {name: "upstate-rails", version: Upstate::Rails::VERSION},
           runtime: {rails: ::Rails.version, ruby: RUBY_VERSION},
@@ -77,6 +78,35 @@ module Upstate
         else
           Check.new(name: "configured", status: "ok", detail: "UPSTATE_HEALTH_TOKEN is set; the endpoint is on.")
         end
+      end
+
+      # Local only: reads settings, sends nothing and starts no thread. Whether the server accepts
+      # reports depends on the environment's Error reporting setting in Upstate, which only
+      # Upstate can confirm.
+      def error_reporting_check(token)
+        settings = Upstate::Rails.config
+        unless settings.errors?
+          return Check.new(name: "error reporting", status: "note",
+            detail: "Off in this process: nothing is sent. Set UPSTATE_ERRORS=1 (or config.upstate.errors = true) to send grouped errors, and turn on Error reporting for this environment in Upstate. Both switches must be on.")
+        end
+        if token.empty?
+          return Check.new(name: "error reporting", status: "failed",
+            detail: "UPSTATE_ERRORS is on but UPSTATE_HEALTH_TOKEN is not set, so there is no credential to send with.",
+            action: "Set UPSTATE_HEALTH_TOKEN for this environment, then deploy.")
+        end
+        uri = begin
+          URI.parse(settings.url)
+        rescue URI::InvalidURIError
+          nil
+        end
+        unless uri.is_a?(URI::HTTP) && uri.host
+          return Check.new(name: "error reporting", status: "failed",
+            detail: "The Upstate URL is not a valid http(s) URL.",
+            action: "Unset UPSTATE_URL (the default is #{Configuration::DEFAULT_URL}) or set it to a full https:// URL.")
+        end
+
+        Check.new(name: "error reporting", status: "ok",
+          detail: "On in this process (role #{settings.role}): grouped errors are sent to #{uri.scheme}://#{uri.host}. Upstate also needs Error reporting turned on for this environment; until it is, reports are refused and dropped. Nothing was sent by this check.")
       end
 
       def endpoint_checks(token)

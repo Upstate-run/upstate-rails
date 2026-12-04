@@ -1,0 +1,457 @@
+# frozen_string_literal: true
+
+require "net/http"
+require "uri"
+require "zlib"
+require "stringio"
+require "socket"
+require "securerandom"
+
+module Upstate
+  module Rails
+    # Pushes scrubbed error items (and, in worker roles, job runs) to Upstate from a background
+    # thread. Fail-open by construction: enqueueing is a bounded, non-blocking memory write, and
+    # everything the thread does is rescued. Idle until something is queued.
+    class Reporter
+      PATH = "/ingest/v1/app-reports"
+      SCHEMA = 1
+      INTERVAL = 10 # seconds between batches
+      BATCH_ITEMS = 50
+      MAX_QUEUE = 500
+      MAX_PER_MINUTE = 200 # new errors queued per minute per process; repeats of a queued error still count
+      MAX_COUNT = 1_000_000 # the contract's ceiling for errors[].count
+      KEY_FRAMES = 3 # top in-app frames that identify "the same error"
+      MAX_WIRE_BYTES = 256 * 1024
+      MAX_RAW_BYTES = 1_000_000
+      MAX_BACKOFF = 600
+      DISABLED_RETRY = 600
+      JOB_RUN_MINUTES = 15
+
+      def self.instance
+        @instance ||= new
+      end
+
+      # Replaces the singleton (tests).
+      def self.reset!
+        @instance&.stop
+        @instance = nil
+      end
+
+      attr_reader :halted, :dropped, :skipped_job_names
+
+      def initialize(sender: nil, clock: -> { Time.now }, thread: true)
+        @threaded = thread
+        @sender = sender || method(:post)
+        @clock = clock
+        @mutex = Mutex.new
+        @wake = ConditionVariable.new
+        @flush_lock = Mutex.new
+        reset_state
+      end
+
+      # True while the server has said stop (401, schema) or reporting is off (403, retried every
+      # 10 minutes). Callers skip the capture work entirely.
+      def paused?
+        return true if @halted
+
+        @paused_until && @clock.call.to_f < @paused_until
+      end
+
+      # Never blocks, never raises. Drops the oldest item when full. An error identical to one
+      # still waiting (same kind, class, scrubbed message and top in-app frames) adds to that
+      # item's `count` instead of taking a slot, also past the per-minute cap, so repeats stay
+      # honest; only a new error over the cap is dropped (and counted in `dropped`).
+      def enqueue(item)
+        return false if paused?
+
+        @mutex.synchronize do
+          reset_state if @pid != Process.pid
+          key = coalesce_key(item)
+          if (queued = @index[key])
+            queued["count"] = [item_count(queued) + item_count(item), MAX_COUNT].min
+            return true
+          end
+          now = @clock.call.to_i / 60
+          if @minute != now
+            @minute = now
+            @minute_count = 0
+          end
+          if (@minute_count += 1) > MAX_PER_MINUTE
+            @dropped += 1
+            return false
+          end
+          if @queue.size >= MAX_QUEUE
+            evicted = @queue.shift
+            forget(evicted)
+            @dropped += item_count(evicted)
+          end
+          @queue << item
+          @index[key] = item
+          ensure_thread
+          @wake.signal if @queue.size >= BATCH_ITEMS
+        end
+        true
+      rescue StandardError
+        false
+      end
+
+      def queue_size = @mutex.synchronize { @queue.size + pending_size }
+
+      # Starts the thread now (worker roles push job runs without waiting for an error).
+      def start
+        @mutex.synchronize do
+          reset_state if @pid != Process.pid
+          ensure_thread unless @halted
+        end
+      rescue StandardError
+        nil
+      end
+
+      # Sends what is queued now (batches of up to 50). Used by the thread, at exit and in tests.
+      # Returns the number of items handed to the server (accepted or deliberately dropped).
+      def flush(deadline: nil, wait: true)
+        return 0 unless wait ? (@flush_lock.lock && true) : @flush_lock.try_lock
+
+        @deadline = deadline
+        sent = 0
+        loop do
+          return sent if paused?
+          return sent if @retry_at && @clock.call.to_f < @retry_at && deadline.nil?
+
+          # A failed batch is resent exactly as it was, with the same batch_id, before anything
+          # newer goes out, so a request whose 202 was lost is never counted twice.
+          parts = @pending
+          unless parts
+            batch, dropped = take_batch
+            job_runs = job_runs_payload
+            return sent if batch.empty? && job_runs.empty? && dropped.zero?
+
+            parts = build_parts(batch, job_runs, dropped)
+          end
+          @pending = nil
+          result = deliver(parts)
+          sent += result.sent
+          return sent if result.retry || (deadline && @clock.call.to_f > deadline)
+        end
+      rescue StandardError
+        sent || 0
+      ensure
+        @deadline = nil
+        @flush_lock.unlock if @flush_lock.owned?
+      end
+
+      def stop
+        @stopped = true
+        @mutex.synchronize { @wake.broadcast }
+        @thread&.join(1) unless @thread == Thread.current
+      rescue StandardError
+        nil
+      end
+
+      # Best-effort final flush when the process exits; bounded to two seconds.
+      def flush_at_exit
+        return if paused? || (@queue.empty? && @pending.nil? && job_runs_payload.empty?)
+
+        # A flush already in flight is left to finish or die with the process.
+        flush(deadline: @clock.call.to_f + 2, wait: false)
+      rescue StandardError
+        nil
+      end
+
+      private
+
+      def reset_state
+        @pid = Process.pid
+        @queue = []
+        @index = {}
+        @dropped = 0
+        @skipped_job_names = 0
+        @minute = nil
+        @minute_count = 0
+        @failures = 0
+        @retry_at = nil
+        @pending = nil
+        @halted = nil
+        @paused_until = nil
+        @thread = nil
+        @stopped = false
+        @job_runs_sent_through = nil
+        @logged = {}
+      end
+
+      def ensure_thread
+        return if !@threaded || @thread&.alive?
+
+        @thread = Thread.new { run }
+        @thread.name = "upstate-reporter"
+        @thread.report_on_exception = false
+      end
+
+      def run
+        until @stopped || @halted
+          @mutex.synchronize { @wake.wait(@mutex, INTERVAL) unless @stopped || (@queue.size >= BATCH_ITEMS && !backing_off?) }
+          break if @stopped
+
+          flush
+        end
+      rescue StandardError
+        nil
+      end
+
+      def backing_off?
+        !!@retry_at && @clock.call.to_f < @retry_at
+      end
+
+      def take_batch
+        @mutex.synchronize do
+          batch = @queue.shift(BATCH_ITEMS)
+          batch.each { |item| forget(item) }
+          [batch, @dropped]
+        end
+      end
+
+      def pending_size
+        @pending ? @pending.sum { |part| part[:batch].size } : 0
+      end
+
+      def coalesce_key(item)
+        # The top in-app frames, else the top frames, as the server's fingerprint does.
+        all = Array(item["frames"]).select { |f| f.is_a?(Hash) }
+        in_app = all.select { |f| f["in_app"] == true }
+        frames = (in_app.empty? ? all : in_app).first(KEY_FRAMES)
+        [item["kind"], item["class"], item["message"], item["at"].to_s[0, 13], frames.map { |f| [f["path"], f["fn"] || f["label"], f["line"]] }]
+      end
+
+      def item_count(item)
+        n = item["count"]
+        n.is_a?(Integer) && n >= 1 ? [n, MAX_COUNT].min : 1
+      end
+
+      def forget(item)
+        key = coalesce_key(item)
+        @index.delete(key) if @index[key].equal?(item)
+      end
+
+      # Closed minutes of this process's job runs, for worker roles only (a polled web container's
+      # own job_runs win on the server, so sending them would be ignored).
+      def job_runs_payload
+        return [] if Upstate::Rails.config.role == "web"
+
+        rollup = Upstate::Rails.job_rollup
+        floor = @clock.call.to_i / 60 - JOB_RUN_MINUTES
+        rollup.closed_minutes(@clock.call).filter_map do |minute, closed|
+          next if minute <= (@job_runs_sent_through || floor) || minute < floor
+
+          items = job_run_items(closed[:items])
+          {minute: Time.at(minute * 60).utc.strftime("%Y-%m-%dT%H:%M:00Z"), minute_epoch: minute, items: items, dropped: [closed[:total] - closed[:items].size, 0].max}
+        end.sort_by { |m| m[:minute_epoch] }
+      rescue StandardError
+        []
+      end
+
+      # Names are cut to the contract's rules (word characters and `: # / . -`, no spaces) so a
+      # batch is never refused for one. Names that collapse onto each other are merged; a name with
+      # nothing usable is skipped and counted in `skipped_job_names`.
+      def job_run_items(items)
+        merged = {}
+        items.each do |name, e|
+          clean = Scrubber.job_name(name)
+          if clean.nil?
+            @skipped_job_names += 1
+            next
+          end
+          if (m = merged[clean])
+            m["count"] += e["count"]
+            m["errors"] += e["errors"]
+            m["duration_buckets"] = m["duration_buckets"].zip(e["buckets"]).map { |a, b| a + b }
+          else
+            merged[clean] = {"name" => clean, "count" => e["count"], "errors" => e["errors"], "duration_buckets" => e["buckets"].dup}
+          end
+        end
+        merged.values
+      end
+
+      def body(part)
+        batch, job_runs, dropped = part.values_at(:batch, :job_runs, :dropped)
+        payload = {
+          "schema" => SCHEMA,
+          "batch_id" => part[:id],
+          "reporter" => {"name" => "upstate-rails", "version" => Upstate::Rails::VERSION},
+          "hostname" => hostname,
+          "version" => app_version,
+          "role" => Upstate::Rails.config.role
+        }
+        payload["errors"] = batch unless batch.empty?
+        unless job_runs.empty?
+          payload["job_runs"] = job_runs.map { |m| {"minute" => m[:minute], "items" => m[:items], "dropped" => m[:dropped]} }
+        end
+        payload["dropped"] = {"errors" => dropped} if dropped > 0
+        payload
+      end
+
+      def hostname
+        name = Socket.gethostname.to_s.gsub(/[^A-Za-z0-9_.\-]/, "")[0, 64]
+        name.empty? ? "unknown" : name
+      rescue StandardError
+        "unknown"
+      end
+
+      def app_version
+        [ENV["KAMAL_VERSION"], ENV["APP_VERSION"]].find { |v| !v.to_s.strip.empty? }&.strip.to_s.then { |v| v.empty? ? "unknown" : v[0, 128] }
+      end
+
+      Result = Struct.new(:retry, :sent)
+
+      def new_batch_id = SecureRandom.uuid
+
+      # Splits a batch that is too big for one request (once, in half; the job runs and the drop
+      # count ride on the first half). Every part gets its own batch_id.
+      def build_parts(batch, job_runs, dropped)
+        part = {batch: batch, job_runs: job_runs, dropped: dropped, id: new_batch_id}
+        raw = JSON.generate(body(part))
+        if (raw.bytesize > MAX_RAW_BYTES || gzip(raw).bytesize > MAX_WIRE_BYTES) && batch.size > 1
+          half = batch.size / 2
+          [
+            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, id: new_batch_id},
+            {batch: batch.drop(half), job_runs: [], dropped: 0, id: new_batch_id}
+          ]
+        else
+          [part]
+        end
+      end
+
+      # Sends the parts in order. A part that must be retried is kept, with the parts behind it,
+      # unchanged. Returns a Result: whether to back off and how many items were handled.
+      def deliver(parts)
+        sent = 0
+        parts.each_with_index do |part, index|
+          if deliver_once(part) == :retry
+            @pending = parts.drop(index)
+            return Result.new(true, sent)
+          end
+          sent += part[:batch].size
+          @job_runs_sent_through = part[:job_runs].map { |m| m[:minute_epoch] }.max || @job_runs_sent_through
+          return Result.new(false, sent) if paused? # told to stop: the rest is dropped
+        end
+        Result.new(false, sent)
+      end
+
+      def deliver_once(part)
+        gz = gzip(JSON.generate(body(part)))
+        status, headers, parsed = @sender.call(gz)
+        outcome = handle(status, headers, parsed)
+        # The dropped count was reported (or deliberately discarded with the batch): consume it.
+        @mutex.synchronize { @dropped = [@dropped - part[:dropped], 0].max } unless outcome == :retry
+        outcome
+      rescue StandardError
+        backoff(nil)
+        :retry
+      end
+
+      def handle(status, headers, parsed)
+        code = parsed.is_a?(Hash) ? parsed.dig("error", "code") : nil
+        case status
+        when 202
+          @failures = 0
+          @retry_at = nil
+          :ok
+        when 401
+          halt!("unauthorized", "the health token was rejected; error reports stay off until the process restarts")
+          :drop
+        when 403
+          @paused_until = @clock.call.to_f + DISABLED_RETRY
+          @mutex.synchronize { @queue.clear; @index.clear }
+          log_once("disabled", "error reporting is off for this environment in Upstate; retrying in 10 minutes")
+          :drop
+        when 422
+          if code == "unsupported_schema"
+            halt!("unsupported_schema", "this Upstate server does not accept this reporter's schema; upgrade upstate-rails or Upstate")
+          else
+            details = parsed.dig("error", "details") if parsed.is_a?(Hash)
+            where = details.is_a?(Hash) ? "#{Scrubber.short(details["path"], 120)}: #{Scrubber.short(details["reason"], 120)}" : "invalid report"
+            log_once("invalid", "Upstate rejected a report (#{where}); batch dropped")
+          end
+          :drop
+        when 429, 503, 500..599
+          backoff(retry_after(headers, status == 503 ? 10 : 60))
+          :retry
+        when 413, 400, 415
+          log_once("rejected", "Upstate rejected a report (HTTP #{status}); batch dropped")
+          :drop
+        else
+          log_once("unexpected", "unexpected response from Upstate (HTTP #{status}); batch dropped")
+          :drop
+        end
+      end
+
+      def halt!(reason, message)
+        @halted = reason
+        @mutex.synchronize { @queue.clear; @index.clear }
+        log_once(reason, message)
+      end
+
+      def retry_after(headers, default)
+        value = headers && (headers["retry-after"] || headers["Retry-After"])
+        seconds = if value.to_s.strip.match?(/\A\d+\z/)
+          value.to_i
+        else
+          # An HTTP-date, relative to the reporter clock.
+          (Time.httpdate(value.to_s.strip) - @clock.call).ceil
+        end
+        seconds > 0 ? [seconds, MAX_BACKOFF].min : default
+      rescue ArgumentError
+        default
+      end
+
+      # Doubles on consecutive failures, capped at 10 minutes.
+      def backoff(base)
+        @failures += 1
+        base ||= 10
+        wait = [base * (2**(@failures - 1)), MAX_BACKOFF].min
+        @retry_at = @clock.call.to_f + wait
+      end
+
+      def log_once(key, message)
+        return if @logged[key]
+
+        @logged[key] = true
+        ::Rails.logger&.warn("[upstate] #{message}")
+      rescue StandardError
+        nil
+      end
+
+      def gzip(raw)
+        io = StringIO.new("".b)
+        gz = Zlib::GzipWriter.new(io, Zlib::DEFAULT_COMPRESSION)
+        gz.write(raw)
+        gz.close
+        io.string
+      end
+
+      # Real transport. Returns [status, headers, parsed_body]. Short timeouts; no keep-alive.
+      def post(gz)
+        uri = URI.join(Upstate::Rails.config.url, PATH)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = uri.scheme == "https"
+        # At exit the whole request must fit the remaining budget.
+        budget = @deadline ? [@deadline - @clock.call.to_f, 0.2].max : nil
+        http.open_timeout = [3, budget].compact.min
+        http.read_timeout = [5, budget].compact.min
+        http.write_timeout = [5, budget].compact.min
+        request = Net::HTTP::Post.new(uri.request_uri)
+        request["Authorization"] = "Bearer #{ENV["UPSTATE_HEALTH_TOKEN"]}"
+        request["Content-Type"] = "application/json"
+        request["Content-Encoding"] = "gzip"
+        request["User-Agent"] = "upstate-rails/#{Upstate::Rails::VERSION}"
+        request.body = gz
+        response = http.request(request)
+        parsed = begin
+          JSON.parse(response.body.to_s[0, 8192])
+        rescue JSON::ParserError
+          nil
+        end
+        [response.code.to_i, response.to_hash.transform_values(&:first), parsed]
+      end
+    end
+  end
+end

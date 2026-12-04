@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+
+- Add opt-in error reports. Off by default: nothing is sent until `UPSTATE_ERRORS=1` (or `config.upstate.errors = true`) is on for the environment in Upstate (Error reporting) and set in the app. Unhandled errors from requests and jobs (Rails.error subscriber, a Rack middleware and ActiveJob notifications) are scrubbed in the process (Rails `filter_parameters` plus credential-shaped patterns), queued in a bounded in-memory queue and pushed from a background thread to `/ingest/v1/app-reports` as gzip JSON, authenticated with `UPSTATE_HEALTH_TOKEN`. It never blocks or raises into the app, backs off on 429 and 503, and stops on 401 and 403 as Upstate instructs. Worker roles also push their per-minute `job_runs`. New settings: `config.upstate.errors`, `url`, `role`, `filter_parameters`, `ignore_exceptions` (and `UPSTATE_ERRORS`, `UPSTATE_URL`, `UPSTATE_ROLE`).
+- Identical errors waiting to be sent (same class, scrubbed message and top in-app frames, within the same hour) are folded into one item with `errors[].count` instead of one item each. Over the 200-per-minute cap a repeat of an error already waiting still raises its count; only a new error over the cap is counted in `dropped.errors`.
+- Job names are cut to Upstate's rules (1 to 200 characters of letters, digits, `_`, `:`, `#`, `/`, `.` and `-`, no spaces) before they are sent, in `job_runs` and in an error's `worker`: other characters become `_`, names that collapse together are merged, and a job with no usable name is skipped, so a batch is never refused for a job name.
+- `rake upstate:verify` reports whether error reports are on in this process. It sends nothing.
+- The health endpoint and its response are unchanged.
+- Every error report carries a `batch_id` (a UUID). A retry after a 503, a 429 or a network error resends the same body under the same id, so a request whose 202 was lost is not counted or billed twice; nothing newer is sent until it is delivered. A batch split to fit the size limit gives each half its own id.
+- Fix the scrubber redacting only the first word of a sensitive value inside escaped JSON (for example `{\"password\":\"a b c\"}` inside a message): the whole value is now redacted in escaped and plain JSON, including values with spaces and escaped quotes.
+
 ## 0.8.0
 
 - Report job runs: a new `job_runs` section with the same per-minute shape as `actions`, built from ActiveJob's `perform.active_job` notification. Each minute lists, per job class, the runs finished (`count`), how many raised (`errors`) and run-time `duration_buckets`. Upstate attributes the runs to the version of the container that executed them, so a deploy can be compared job by job. Class names only: never arguments, queue names, job ids or exception details. It covers ActiveJob jobs run in the same container that serves `/upstate/health` (for example Solid Queue inside Puma, or GoodJob in async mode); a native Sidekiq worker emits no ActiveJob event and a job-only container that nothing reads is not reported. Kept in per-process files like `actions` (`jobs-<pid>.json` in the same temporary directory), at most 200 class names per minute.

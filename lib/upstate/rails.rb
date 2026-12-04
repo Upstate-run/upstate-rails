@@ -39,8 +39,23 @@ module Upstate
         @flush_disabled = true
       end
 
+      # `rake upstate:verify` also keeps the error reporter from capturing or starting a thread.
+      def verifying!
+        @verifying = true
+        disable_flush!
+      end
+
+      def verifying?
+        !!@verifying
+      end
+
       def flush_disabled?
         !!@flush_disabled
+      end
+
+      # Settings for the error reporter (`config.upstate` in a Rails app). Off by default.
+      def config
+        @config ||= Configuration.new
       end
 
       # Subscribes once to process_action.action_controller.
@@ -93,6 +108,10 @@ module Upstate
   end
 end
 
+require_relative "rails/configuration"
+require_relative "rails/scrubber"
+require_relative "rails/reporter"
+require_relative "rails/errors"
 require_relative "rails/action_store"
 require_relative "rails/action_rollup"
 require_relative "rails/jobs/solid_queue"

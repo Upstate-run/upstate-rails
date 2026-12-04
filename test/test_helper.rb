@@ -32,6 +32,12 @@ end
 DummyApp.initialize!
 
 class Minitest::Test
+  # Verify.call marks the process as verifying for good; undo that between tests.
+  def after_teardown
+    super
+    Upstate::Rails.instance_variable_set(:@verifying, false)
+  end
+
   # Sets env vars for the duration of a block.
   def with_env(vars)
     old = vars.keys.to_h { |k| [k, ENV[k]] }
