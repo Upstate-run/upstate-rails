@@ -61,11 +61,15 @@ module Upstate
       # still waiting (same kind, class, scrubbed message and top in-app frames) adds to that
       # item's `count` instead of taking a slot, also past the per-minute cap, so repeats stay
       # honest; only a new error over the cap is dropped (and counted in `dropped`).
-      def enqueue(item)
+      #
+      # `generation:` is the value of `generation` read before the caller decided reporting was
+      # on; an item built across a discard (reporting went off meanwhile) is refused.
+      def enqueue(item, generation: nil)
         return false if paused?
 
         @mutex.synchronize do
           reset_state if @pid != Process.pid
+          return false if generation && generation != @generation
           key = coalesce_key(item)
           if (queued = @index[key])
             queued["count"] = [item_count(queued) + item_count(item), MAX_COUNT].min
@@ -95,6 +99,38 @@ module Upstate
         false
       end
 
+      # Bumped by every discard (reporting went off), so work begun before it can be refused.
+      def generation
+        @mutex.synchronize do
+          reset_state if @pid != Process.pid # a forked child starts from its own state
+          @generation
+        end
+      end
+
+      # Throws away everything queued or waiting for a retry (reporting went off in Upstate).
+      def discard!
+        @mutex.synchronize do
+          @queue.clear
+          @index.clear
+          @pending = nil
+          @dropped = 0
+          @failures = 0
+          @retry_at = nil
+          # A flush already holding batch parts must neither send them nor restore them.
+          @generation += 1
+        end
+        true
+      rescue StandardError
+        false
+      end
+
+      # Auto settings turned reporting back on: a pause that came from a 403 `reporting_disabled`
+      # no longer applies. (A forced-on app never goes through here and keeps its cooldown.)
+      def resume!
+        @paused_until = nil
+        true
+      end
+
       def queue_size = @mutex.synchronize { @queue.size + pending_size }
 
       # Starts the thread now (worker roles push job runs without waiting for an error).
@@ -114,7 +150,12 @@ module Upstate
 
         @deadline = deadline
         sent = 0
+        # One generation for the whole flush: if reporting goes off meanwhile, it ends here.
+        generation = @generation
         loop do
+          return sent if @generation != generation
+          # Also stops a flush that began just after reporting went off.
+          return sent unless Errors.enabled?
           return sent if paused?
           return sent if @retry_at && @clock.call.to_f < @retry_at && deadline.nil?
 
@@ -129,7 +170,7 @@ module Upstate
             parts = build_parts(batch, job_runs, dropped)
           end
           @pending = nil
-          result = deliver(parts)
+          result = deliver(parts, generation)
           sent += result.sent
           return sent if result.retry || (deadline && @clock.call.to_f > deadline)
         end
@@ -150,7 +191,7 @@ module Upstate
 
       # Best-effort final flush when the process exits; bounded to two seconds.
       def flush_at_exit
-        return if paused? || (@queue.empty? && @pending.nil? && job_runs_payload.empty?)
+        return if paused? || !Errors.enabled? || (@queue.empty? && @pending.nil? && job_runs_payload.empty?)
 
         # A flush already in flight is left to finish or die with the process.
         flush(deadline: @clock.call.to_f + 2, wait: false)
@@ -177,6 +218,7 @@ module Upstate
         @stopped = false
         @job_runs_sent_through = nil
         @logged = {}
+        @generation = 0
       end
 
       def ensure_thread
@@ -192,7 +234,8 @@ module Upstate
           @mutex.synchronize { @wake.wait(@mutex, INTERVAL) unless @stopped || (@queue.size >= BATCH_ITEMS && !backing_off?) }
           break if @stopped
 
-          flush
+          # Off in Upstate (or switched off): nothing is sent and nothing stays queued.
+          Errors.enabled? ? flush : discard!
         end
       rescue StandardError
         nil
@@ -322,11 +365,14 @@ module Upstate
 
       # Sends the parts in order. A part that must be retried is kept, with the parts behind it,
       # unchanged. Returns a Result: whether to back off and how many items were handled.
-      def deliver(parts)
+      def deliver(parts, generation)
         sent = 0
         parts.each_with_index do |part, index|
+          # Reporting went off since this flush took the parts: send nothing more.
+          return Result.new(false, sent) if @generation != generation
+
           if deliver_once(part) == :retry
-            @pending = parts.drop(index)
+            @mutex.synchronize { @pending = parts.drop(index) if @generation == generation }
             return Result.new(true, sent)
           end
           sent += part[:batch].size
@@ -360,6 +406,8 @@ module Upstate
           :drop
         when 403
           @paused_until = @clock.call.to_f + DISABLED_RETRY
+          # In auto the app stops capturing until Upstate says on again.
+          Settings.instance.turn_off! if Upstate::Rails.config.errors_mode == :auto
           @mutex.synchronize { @queue.clear; @index.clear }
           log_once("disabled", "error reporting is off for this environment in Upstate; retrying in 10 minutes")
           :drop

@@ -3,7 +3,8 @@
 module Upstate
   module Rails
     class Railtie < ::Rails::Railtie
-      # config.upstate.errors = true (or UPSTATE_ERRORS=1) turns the error reporter on.
+      # Error reporting follows the environment's setting in Upstate; config.upstate.errors = true
+      # (or UPSTATE_ERRORS=1) forces it on, false (or UPSTATE_ERRORS=0) keeps it off.
       config.upstate = Upstate::Rails.config
 
       # Always in the stack (one boolean check per request when reporting is off), because the
@@ -52,9 +53,12 @@ module Upstate
         end
       end
 
-      # The error reporter. Installs nothing and starts no thread unless it is switched on.
+      # The error reporter. Installs nothing and starts no thread when it is switched off or there
+      # is no token. Otherwise it only captures while Upstate has Error reporting on.
       config.after_initialize do
-        next unless Upstate::Rails::Errors.enabled?
+        next unless Upstate::Rails::Errors.possible?
+
+        Upstate::Rails::Settings.instance.active? if Upstate::Rails.config.errors_mode == :auto
 
         Upstate::Rails::Errors.install!
         reporter = Upstate::Rails::Reporter.instance

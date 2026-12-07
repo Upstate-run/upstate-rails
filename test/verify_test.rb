@@ -188,16 +188,31 @@ class VerifyErrorReportingTest < Minitest::Test
     Upstate::Rails.config.instance_variable_set(:@url, nil)
   end
 
-  def test_off_is_a_note_that_names_both_switches
-    result = check({"UPSTATE_ERRORS" => nil})
+  def test_unset_is_auto_says_it_asks_upstate_and_sends_and_asks_nothing
+    result = check({"UPSTATE_ERRORS" => nil, "UPSTATE_URL" => nil})
+    assert_equal "ok", result[:status]
+    assert_match "Auto", result[:detail]
+    assert_match "this app asks https://upstate.cloud about every five minutes", result[:detail]
+    assert_match "Nothing was sent or asked by this check", result[:detail]
+  end
+
+  def test_auto_without_a_token_is_a_note
+    result = check({"UPSTATE_ERRORS" => nil}, token: "")
     assert_equal "note", result[:status]
-    assert_match "Both switches must be on", result[:detail]
+    assert_match "Auto, but UPSTATE_HEALTH_TOKEN is not set", result[:detail]
+  end
+
+  def test_off_is_a_note_and_never_asks
+    result = check({"UPSTATE_ERRORS" => "0"})
+    assert_equal "note", result[:status]
+    assert_match "never asks Upstate", result[:detail]
   end
 
   def test_on_is_ok_and_says_nothing_was_sent
     result = check({"UPSTATE_ERRORS" => "1", "UPSTATE_URL" => nil})
     assert_equal "ok", result[:status]
     assert_match "upstate.cloud", result[:detail]
+    assert_match "without asking Upstate", result[:detail]
     assert_match "Nothing was sent by this check", result[:detail]
     refute_includes result[:detail], "tok"
   end

@@ -3,7 +3,7 @@
 module Upstate
   module Rails
     # Captures unhandled errors (requests and jobs) and hands scrubbed items to the Reporter.
-    # Nothing here raises into the app, and nothing runs unless `config.upstate.errors` is on.
+    # Nothing here raises into the app, and nothing is captured unless error reporting is on (`enabled?`).
     module Errors
       MAX_CONTEXT_BYTES = 2048
 
@@ -28,6 +28,8 @@ module Upstate
         end
 
         def call(env)
+          # A forked web worker inherits no settings thread: restart it from the request path.
+          Settings.instance.ensure_polling if Errors.auto?
           @app.call(env)
         rescue Exception => e # rubocop:disable Lint/RescueException
           Errors.capture(e, kind: "request", env: env) if Errors.enabled?
@@ -39,13 +41,33 @@ module Upstate
       @mutex = Mutex.new
 
       class << self
+        # Whether anything may be captured, queued or sent right now: a health token is present
+        # and either the switch is forced on, or it is unset (auto) and Upstate last said Error
+        # reporting is on for this environment.
         def enabled?
-          !Upstate::Rails.verifying? && Upstate::Rails.config.errors? && !ENV["UPSTATE_HEALTH_TOKEN"].to_s.empty?
+          return false if Upstate::Rails.verifying? || !possible?
+
+          case Upstate::Rails.config.errors_mode
+          when :on then true
+          when :auto then Settings.instance.active?
+          else false
+          end
         end
 
-        # Installs the subscribers once. Called after initialization when reporting is on.
+        # Unset switch with a token: the app follows Upstate's setting.
+        def auto?
+          possible? && Upstate::Rails.config.errors_mode == :auto
+        end
+
+        # Whether reporting could ever turn on: not switched off and a token is present.
+        def possible?
+          !Upstate::Rails.verifying? && Upstate::Rails.config.errors_mode != :off && !ENV["UPSTATE_HEALTH_TOKEN"].to_s.empty?
+        end
+
+        # Installs the subscribers once. Called after initialization unless reporting is off.
+        # Each subscriber checks `enabled?` per event, so nothing is captured while Upstate says off.
         def install!
-          return if @installed || !enabled?
+          return if @installed || !possible?
 
           @installed = true
           ::Rails.error.subscribe(Subscriber.new) if ::Rails.respond_to?(:error)
@@ -69,6 +91,7 @@ module Upstate
             capture(error, kind: "job", job: payload[:job]) if error
             # A forked worker inherits no thread: (re)start it from the job path.
             Reporter.instance.start if Upstate::Rails.config.role != "web"
+            Settings.instance.ensure_polling if auto?
           rescue StandardError
             nil
           end
@@ -76,12 +99,13 @@ module Upstate
 
         # Returns true when an item was queued. Never raises.
         def capture(error, kind:, env: nil, job: nil)
+          generation = Reporter.instance.generation
           return false unless enabled? && error.is_a?(Exception)
           return false if ignored?(error)
           return false if Reporter.instance.paused?
           return false unless first_sighting?(error)
 
-          Reporter.instance.enqueue(build(error, kind, env, job))
+          Reporter.instance.enqueue(build(error, kind, env, job), generation: generation)
         rescue StandardError
           false
         end

@@ -32,6 +32,12 @@ end
 DummyApp.initialize!
 
 class Minitest::Test
+  # Tests never reach the network: a fresh Settings with no thread and an offline fetcher.
+  def before_setup
+    super
+    Upstate::Rails::Settings.instance_variable_set(:@instance, Upstate::Rails::Settings.new(thread: false, fetcher: -> {}))
+  end
+
   # Verify.call marks the process as verifying for good; undo that between tests.
   def after_teardown
     super

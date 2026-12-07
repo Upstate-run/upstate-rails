@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1
+
+- Error reports need one switch, in Upstate. Upgrade, set `UPSTATE_HEALTH_TOKEN`, and turn on **Error reporting** for the environment in Upstate. Within about five minutes the app starts sending; no app setting is needed. Your app captures, queues and sends nothing while Error reporting is off in Upstate.
+- When `config.upstate.errors` and `UPSTATE_ERRORS` are unset (auto), the app asks `GET /ingest/v1/app-reports/settings` with the health token, from a background thread after boot and then about every five minutes (plus or minus 10%), and never blocks boot, a request or a job. A failed check keeps the last answer and retries; a 401, 403 or 404 (for example from an older Upstate) leaves reporting off and asks again after 15 minutes. A report answered 403 `reporting_disabled` stops capture until the next check. Turning Error reporting off in Upstate discards anything still queued.
+- `UPSTATE_ERRORS=0` or `config.upstate.errors = false` keeps it off: nothing is captured and the app never asks. `UPSTATE_ERRORS=1` or `config.upstate.errors = true` still forces it on without asking, as in 0.9.0.
+- `bin/rails upstate:verify` shows the app switch (auto, on or off) in the `error reporting` check. In auto it says the app asks Upstate. It sends and asks nothing.
+- Fix the slowest-actions error count: an action counts as an error only when its final status is 5xx. An exception Rails maps to a 4xx response (for example `ActiveRecord::RecordNotFound` becoming a 404) is no longer counted, so the Health tab no longer shows a server error that kamal-proxy never saw. A raised `RuntimeError` or a 503 still counts.
+
 ## 0.9.0
 
 - Add opt-in error reports. Off by default: nothing is sent until `UPSTATE_ERRORS=1` (or `config.upstate.errors = true`) is on for the environment in Upstate (Error reporting) and set in the app. Unhandled errors from requests and jobs (Rails.error subscriber, a Rack middleware and ActiveJob notifications) are scrubbed in the process (Rails `filter_parameters` plus credential-shaped patterns), queued in a bounded in-memory queue and pushed from a background thread to `/ingest/v1/app-reports` as gzip JSON, authenticated with `UPSTATE_HEALTH_TOKEN`. It never blocks or raises into the app, backs off on 429 and 503, and stops on 401 and 403 as Upstate instructs. Worker roles also push their per-minute `job_runs`. New settings: `config.upstate.errors`, `url`, `role`, `filter_parameters`, `ignore_exceptions` (and `UPSTATE_ERRORS`, `UPSTATE_URL`, `UPSTATE_ROLE`).

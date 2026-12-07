@@ -98,11 +98,21 @@ module Upstate
       # error flag are kept; params, paths, SQL and exception details are not read.
       def record_event(event)
         payload = event.payload
-        status = payload[:status].to_i
-        error = status >= 500 || !payload[:exception].nil? || !payload[:exception_object].nil?
+        error = action_error?(payload)
         rollup.record("#{payload[:controller]}##{payload[:action]}", event.duration, payload[:db_runtime], error)
       rescue StandardError
         nil
+      end
+
+      # An action is an error only when its final status is 5xx. For an exception that is the
+      # status Rails maps it to, so a RecordNotFound (404) is not an error, a RuntimeError is.
+      def action_error?(payload)
+        name = Array(payload[:exception]).first || payload[:exception_object]&.class&.name
+        return payload[:status].to_i >= 500 if name.nil?
+
+        ActionDispatch::ExceptionWrapper.status_code_for_exception(name.to_s) >= 500
+      rescue StandardError
+        true
       end
     end
   end
@@ -111,6 +121,7 @@ end
 require_relative "rails/configuration"
 require_relative "rails/scrubber"
 require_relative "rails/reporter"
+require_relative "rails/settings"
 require_relative "rails/errors"
 require_relative "rails/action_store"
 require_relative "rails/action_rollup"

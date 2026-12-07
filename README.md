@@ -1,6 +1,6 @@
 # upstate-rails
 
-Rails app health for [Upstate](https://upstate.cloud): boot facts, migrations, database health, Puma, jobs, and the slowest actions. Counts only. Grouped error reports are available, and off until you switch them on (see [Error reports](#error-reports-off-by-default)).
+Rails app health for [Upstate](https://upstate.cloud): boot facts, migrations, database health, Puma, jobs, and the slowest actions. Counts only. Grouped error reports are available, and off until you turn them on in Upstate (see [Error reports](#error-reports-off-by-default)).
 
 The gem adds one endpoint, `GET /upstate/health`. Upstate's host observer reads it from inside your server, over your private Docker network, every minute. By default nothing is sent anywhere by the gem itself.
 
@@ -21,18 +21,20 @@ The gem adds one endpoint, `GET /upstate/health`. Upstate's host observer reads 
 
 ## What is never sent
 
-No params, URLs or paths, SQL, row data, IP addresses, raw user agents, headers, cookies, job arguments, logs, or traces. By default an error is only a count (a 5xx response or an unhandled exception), and exception classes and messages are not read. Queue names and job class names are sent as described above (code identifiers, never arguments). With error reports switched on, the exception class, a scrubbed message and backtrace frames are sent, as described next.
+No params, URLs or paths, SQL, row data, IP addresses, raw user agents, headers, cookies, job arguments, logs, or traces. By default an error is only a count (a 5xx response or an unhandled exception), and exception classes and messages are not read. Queue names and job class names are sent as described above (code identifiers, never arguments). With error reports turned on, the exception class, a scrubbed message and backtrace frames are sent, as described next.
 
 ## Error reports (off by default)
 
-Two switches, both off by default. Nothing is sent until both are on:
+Off until you turn it on in Upstate. Your app captures, queues and sends nothing while Error reporting is off in Upstate. To use it:
 
-1. In Upstate: the environment's **Error reporting** setting (project Settings, owner or admin). While it is off, Upstate refuses every report.
-2. In your app: `UPSTATE_ERRORS=1`, or `config.upstate.errors = true`.
+1. Upgrade to `upstate-rails` 0.9.1 or later and set `UPSTATE_HEALTH_TOKEN`.
+2. In Upstate, turn on **Error reporting** for the environment (project Settings, owner or admin).
 
-The app switch alone starts sending from your server; Upstate then refuses the batch and the reporter pauses for 10 minutes. So switch Upstate on first.
+Within about five minutes your app starts sending. It asks Upstate in the background (`GET /ingest/v1/app-reports/settings`, with the health token) after boot and then about every five minutes, so turning it off in Upstate stops capture within the same time. Nothing waits on that request.
 
-A gem upgrade alone sends nothing. With both on, the gem sends unhandled errors from requests and jobs to `POST /ingest/v1/app-reports` on Upstate (`https://upstate.cloud`, or `UPSTATE_URL`), authenticated with `UPSTATE_HEALTH_TOKEN`, from a background thread. Reports are batched every 10 seconds or 50 errors, gzip-compressed, held in a bounded in-memory queue (oldest dropped first, at most 200 new errors a minute per process). Identical errors (same class, message and top in-app frames) waiting to be sent are folded into one item with a `count`, and over the per-minute limit a repeat of an error already waiting still raises that count, so repeats stay accurate; only a new error over the limit is dropped. Job names are cut to Upstate's rules (letters, digits, `_`, `:`, `#`, `/`, `.` and `-`, no spaces) before they are sent. The reporter never blocks or raises into a request or job. If Upstate refuses the token the reporter stops until the process restarts; if Error reporting is off it retries at most every 10 minutes; on rate limits and outages it backs off.
+To keep error reporting off in an app whatever Upstate says, set `UPSTATE_ERRORS=0` (or `config.upstate.errors = false`): nothing is captured and the app never asks. `UPSTATE_ERRORS=1` (or `config.upstate.errors = true`) still forces it on without asking; Upstate still accepts reports only while Error reporting is on for the environment.
+
+While Error reporting is on, the gem sends unhandled errors from requests and jobs to `POST /ingest/v1/app-reports` on Upstate (`https://upstate.cloud`, or `UPSTATE_URL`), authenticated with `UPSTATE_HEALTH_TOKEN`, from a background thread. Reports are batched every 10 seconds or 50 errors, gzip-compressed, held in a bounded in-memory queue (oldest dropped first, at most 200 new errors a minute per process). Identical errors (same class, message and top in-app frames) waiting to be sent are folded into one item with a `count`, and over the per-minute limit a repeat of an error already waiting still raises that count, so repeats stay accurate; only a new error over the limit is dropped. Job names are cut to Upstate's rules (letters, digits, `_`, `:`, `#`, `/`, `.` and `-`, no spaces) before they are sent. The reporter never blocks or raises into a request or job. If Upstate refuses the token the reporter stops until the process restarts; if Error reporting is off it retries at most every 10 minutes; on rate limits and outages it backs off.
 
 What an error report contains, and nothing else:
 
@@ -50,14 +52,14 @@ Which errors count: every unhandled exception in a request or job, and handled e
 Settings, in an initializer:
 
 ```ruby
-Rails.application.config.upstate.errors = true                        # or UPSTATE_ERRORS=1
+Rails.application.config.upstate.errors = false                       # or UPSTATE_ERRORS=0: never capture or ask; true (or 1) forces it on
 Rails.application.config.upstate.url = "https://upstate.cloud"        # or UPSTATE_URL
 Rails.application.config.upstate.role = "job"                         # or UPSTATE_ROLE; detected by default
 Rails.application.config.upstate.filter_parameters = [:order_note]    # added to filter_parameters
 Rails.application.config.upstate.ignore_exceptions = ["Stripe::CardError"]
 ```
 
-`bin/rails upstate:verify` shows whether error reports are on in this process. It sends nothing.
+`bin/rails upstate:verify` shows the app switch (auto, on or off). In auto it says the app asks Upstate. It sends and asks nothing.
 
 ## Install
 
@@ -108,7 +110,7 @@ You should get `200` and JSON starting with `"schema": 1`. A `503` means the dat
 bin/rails upstate:verify
 ```
 
-Read-only. It sends nothing to Upstate and writes nothing (no cache probe, no job-system access, no action-rollup flush, no credential change), though it reads your database to build the response, as the endpoint does. It does not touch the cache, Sidekiq or other job systems, recurring-job tables or action rollups. It shows whether the reporter is on or disabled, whether error reports are on in this process (they are off unless you switched them on), that a token is present (its value is never printed), the reporter, Rails and Ruby versions, and that the endpoint rejects a wrong token, accepts the configured one and answers with schema 1 (the version it shows is your `APP_VERSION` or `KAMAL_VERSION`, not the gem's). It exits non-zero when something needs fixing and says what to do. It never runs on install, only when you invoke it.
+Read-only. It sends nothing to Upstate and writes nothing (no cache probe, no job-system access, no action-rollup flush, no credential change), though it reads your database to build the response, as the endpoint does. It does not touch the cache, Sidekiq or other job systems, recurring-job tables or action rollups. It shows whether the reporter is on or disabled, the error reports switch (auto, on or off), that a token is present (its value is never printed), the reporter, Rails and Ruby versions, and that the endpoint rejects a wrong token, accepts the configured one and answers with schema 1 (the version it shows is your `APP_VERSION` or `KAMAL_VERSION`, not the gem's). It exits non-zero when something needs fixing and says what to do. It never runs on install, only when you invoke it.
 
 To check production, run it inside the container:
 

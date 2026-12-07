@@ -80,16 +80,23 @@ module Upstate
         end
       end
 
-      # Local only: reads settings, sends nothing and starts no thread. Whether the server accepts
-      # reports depends on the environment's Error reporting setting in Upstate, which only
-      # Upstate can confirm.
+      # Local only: reads settings, sends nothing, asks Upstate nothing and starts no thread. The app
+      # switch is auto (Upstate's Error reporting setting for this environment decides), on
+      # (forced) or off.
       def error_reporting_check(token)
         settings = Upstate::Rails.config
-        unless settings.errors?
+        mode = settings.errors_mode
+        if mode == :off
           return Check.new(name: "error reporting", status: "note",
-            detail: "Off in this process: nothing is sent. Set UPSTATE_ERRORS=1 (or config.upstate.errors = true) to send grouped errors, and turn on Error reporting for this environment in Upstate. Both switches must be on.")
+            detail: "Off for this app (UPSTATE_ERRORS=0 or config.upstate.errors = false). Nothing is captured or sent, and this app never asks Upstate.",
+            action: "To let Upstate decide, remove UPSTATE_ERRORS and config.upstate.errors, then turn on Error reporting for this environment in Upstate.")
         end
         if token.empty?
+          if mode == :auto
+            return Check.new(name: "error reporting", status: "note",
+              detail: "Auto, but UPSTATE_HEALTH_TOKEN is not set, so nothing is captured, sent or asked.",
+              action: "Set UPSTATE_HEALTH_TOKEN for this environment, then turn on Error reporting for it in Upstate.")
+          end
           return Check.new(name: "error reporting", status: "failed",
             detail: "UPSTATE_ERRORS is on but UPSTATE_HEALTH_TOKEN is not set, so there is no credential to send with.",
             action: "Set UPSTATE_HEALTH_TOKEN for this environment, then deploy.")
@@ -105,8 +112,13 @@ module Upstate
             action: "Unset UPSTATE_URL (the default is #{Configuration::DEFAULT_URL}) or set it to a full https:// URL.")
         end
 
-        Check.new(name: "error reporting", status: "ok",
-          detail: "On in this process (role #{settings.role}): grouped errors are sent to #{uri.scheme}://#{uri.host}. Upstate also needs Error reporting turned on for this environment; until it is, reports are refused and dropped. Nothing was sent by this check.")
+        if mode == :auto
+          Check.new(name: "error reporting", status: "ok",
+            detail: "Auto (role #{settings.role}): this app asks #{uri.scheme}://#{uri.host} about every five minutes and captures and sends grouped errors only while Error reporting is on for this environment in Upstate. Nothing was sent or asked by this check.")
+        else
+          Check.new(name: "error reporting", status: "ok",
+            detail: "On (UPSTATE_ERRORS=1 or config.upstate.errors = true; role #{settings.role}): grouped errors are sent to #{uri.scheme}://#{uri.host} without asking Upstate. Upstate accepts them only while Error reporting is on for this environment. Nothing was sent by this check.")
+        end
       end
 
       def endpoint_checks(token)

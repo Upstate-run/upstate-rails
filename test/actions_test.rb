@@ -72,6 +72,34 @@ class ActionsTest < Minitest::Test
     refute_includes JSON.generate(closed), "secret"
   end
 
+  def test_only_a_final_5xx_counts_as_an_error
+    Upstate::Rails.rollup = rollup
+    Upstate::Rails.subscribe!
+    begin
+      instrument = lambda do |**payload|
+        ActiveSupport::Notifications.instrument("process_action.action_controller", {controller: "LearnController", action: "show"}.merge(payload)) {}
+      end
+      # RecordNotFound maps to 404, with or without the status Rails put in the payload.
+      instrument.call(status: 404, exception: ["ActiveRecord::RecordNotFound", "x"], exception_object: ActiveRecord::RecordNotFound.new("x"))
+      instrument.call(status: 500, exception: ["ActiveRecord::RecordNotFound", "x"])
+      instrument.call(status: 404)
+      assert_equal 0, rollup_errors
+      instrument.call(status: 500, exception: ["RuntimeError", "x"], exception_object: RuntimeError.new("x"))
+      assert_equal 1, rollup_errors
+      instrument.call(status: 503)
+      assert_equal 2, rollup_errors
+    ensure
+      Upstate::Rails.unsubscribe!
+    end
+  end
+
+  def rollup_errors
+    @now += 60
+    errors = rollup.snapshot_closed.values.sum { |m| m.fetch("LearnController#show", {}).fetch("errors", 0) }
+    @now -= 60
+    errors
+  end
+
   def test_only_top_25_by_total_time_per_minute
     30.times { |i| rollup.record("C#a#{i}", (i + 1) * 10.0, 0, false) }
     @now += 60

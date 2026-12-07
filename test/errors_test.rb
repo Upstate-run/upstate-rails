@@ -188,6 +188,18 @@ class ErrorsTest < Minitest::Test
     with_env("UPSTATE_ERRORS" => "0") { refute Upstate::Rails.config.errors? }
   end
 
+  def test_the_switch_is_on_off_or_auto
+    @config.errors = nil
+    {nil => :auto, "" => :auto, "maybe" => :auto, "1" => :on, "true" => :on, "0" => :off, "false" => :off}.each do |value, mode|
+      with_env("UPSTATE_ERRORS" => value) { assert_equal mode, @config.errors_mode, value.inspect }
+    end
+    @config.errors = true
+    assert_equal :on, @config.errors_mode
+    @config.errors = false
+    assert_equal :off, @config.errors_mode
+    with_env("UPSTATE_ERRORS" => "1") { assert_equal :off, @config.errors_mode }
+  end
+
   def test_needs_the_health_token
     with_env("UPSTATE_HEALTH_TOKEN" => nil) { refute Upstate::Rails::Errors.capture(raised, kind: "request") }
   end

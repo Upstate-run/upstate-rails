@@ -19,10 +19,17 @@ class ReporterTest < Minitest::Test
     @reporter = Upstate::Rails::Reporter.new(sender: sender, clock: -> { @now }, thread: false)
     @saved_role = Upstate::Rails.config.role
     Upstate::Rails.config.role = "web"
+    # The thread sends only while error reporting is on.
+    @saved_errors = Upstate::Rails.config.instance_variable_get(:@errors)
+    @saved_token = ENV["UPSTATE_HEALTH_TOKEN"]
+    Upstate::Rails.config.errors = true
+    ENV["UPSTATE_HEALTH_TOKEN"] = "tok_test_value"
   end
 
   def teardown
     Upstate::Rails.config.role = @saved_role
+    Upstate::Rails.config.errors = @saved_errors
+    ENV["UPSTATE_HEALTH_TOKEN"] = @saved_token
   end
 
   def item(n = 1)

@@ -3,13 +3,17 @@
 module Upstate
   module Rails
     # Settings for the error reporter, reachable as `config.upstate` in a Rails initializer or
-    # environment file. Everything is off by default.
+    # environment file. Error reporting needs no setting here: Upstate's per-environment Error
+    # reporting setting decides, unless you force it on or off.
     class Configuration
       DEFAULT_URL = "https://upstate.cloud"
       TRUTHY = %w[1 true yes on].freeze
+      FALSY = %w[0 false no off].freeze
 
-      # Send grouped errors and worker job runs to Upstate. Default: UPSTATE_ERRORS=1.
-      # The environment's Error reporting setting in Upstate must also be on.
+      # The app's own switch for grouped errors and worker job runs. Unset (the default, "auto"):
+      # the app asks Upstate and captures only while Error reporting is on for the environment.
+      # `true` or UPSTATE_ERRORS=1 forces it on without asking; `false` or UPSTATE_ERRORS=0 keeps
+      # it off and never asks. Upstate accepts reports only while its setting is on either way.
       attr_writer :errors
       # Base URL of Upstate. Default: UPSTATE_URL, else https://upstate.cloud.
       attr_writer :url
@@ -28,14 +32,28 @@ module Upstate
         @ignore_exceptions = []
       end
 
-      def errors
-        return @errors unless @errors.nil?
+      # :on, :off or :auto.
+      def errors_mode
+        return @errors ? :on : :off unless @errors.nil?
 
-        TRUTHY.include?(ENV["UPSTATE_ERRORS"].to_s.strip.downcase)
+        value = ENV["UPSTATE_ERRORS"].to_s.strip.downcase
+        if TRUTHY.include?(value)
+          :on
+        elsif FALSY.include?(value)
+          :off
+        else
+          :auto
+        end
       end
 
+      # true (forced on), false (off) or nil (auto).
+      def errors
+        {on: true, off: false, auto: nil}.fetch(errors_mode)
+      end
+
+      # Forced on, without asking Upstate.
       def errors?
-        !!errors
+        errors_mode == :on
       end
 
       def url
