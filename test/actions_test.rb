@@ -67,7 +67,7 @@ class ActionsTest < Minitest::Test
     assert_equal 2, e["errors"]
     assert_equal 3, e["buckets"].sum
     assert_equal 3.0, e["db_ms"]
-    assert_equal %w[buckets count db_ms errors total_ms], e.keys.sort
+    assert_equal %w[buckets count db_ms errors http_ms total_ms view_ms], e.keys.sort
     refute_includes JSON.generate(closed), "RuntimeError"
     refute_includes JSON.generate(closed), "secret"
   end

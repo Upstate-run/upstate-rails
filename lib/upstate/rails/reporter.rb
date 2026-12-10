@@ -133,6 +133,14 @@ module Upstate
 
       def queue_size = @mutex.synchronize { @queue.size + pending_size }
 
+      # Cheap, lock-free check for the request path: starts the thread if it is not running in this
+      # process (a web process starts it for performance detail without waiting for an error).
+      def ensure_running
+        return if @pid == Process.pid && @thread&.alive?
+
+        start
+      end
+
       # Starts the thread now (worker roles push job runs without waiting for an error).
       def start
         @mutex.synchronize do
@@ -155,7 +163,7 @@ module Upstate
         loop do
           return sent if @generation != generation
           # Also stops a flush that began just after reporting went off.
-          return sent unless Errors.enabled?
+          return sent unless sending?
           return sent if paused?
           return sent if @retry_at && @clock.call.to_f < @retry_at && deadline.nil?
 
@@ -165,9 +173,10 @@ module Upstate
           unless parts
             batch, dropped = take_batch
             job_runs = job_runs_payload
-            return sent if batch.empty? && job_runs.empty? && dropped.zero?
+            performance = performance_payload
+            return sent if batch.empty? && job_runs.empty? && dropped.zero? && performance.nil?
 
-            parts = build_parts(batch, job_runs, dropped)
+            parts = build_parts(batch, job_runs, dropped, performance)
           end
           @pending = nil
           result = deliver(parts, generation)
@@ -191,7 +200,7 @@ module Upstate
 
       # Best-effort final flush when the process exits; bounded to two seconds.
       def flush_at_exit
-        return if paused? || !Errors.enabled? || (@queue.empty? && @pending.nil? && job_runs_payload.empty?)
+        return if paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil?)
 
         # A flush already in flight is left to finish or die with the process.
         flush(deadline: @clock.call.to_f + 2, wait: false)
@@ -217,6 +226,7 @@ module Upstate
         @thread = nil
         @stopped = false
         @job_runs_sent_through = nil
+        @performance_sent_through = nil
         @logged = {}
         @generation = 0
       end
@@ -235,10 +245,15 @@ module Upstate
           break if @stopped
 
           # Off in Upstate (or switched off): nothing is sent and nothing stays queued.
-          Errors.enabled? ? flush : discard!
+          sending? ? flush : discard!
         end
       rescue StandardError
         nil
+      end
+
+      # Something may go out: error reporting is on, or Upstate has asked for performance detail.
+      def sending?
+        Errors.enabled? || Performance.enabled?
       end
 
       def backing_off?
@@ -314,6 +329,15 @@ module Upstate
         merged.values
       end
 
+      # The performance section for closed minutes not yet sent: {section:, through:} or nil.
+      def performance_payload
+        return nil unless Performance.enabled?
+
+        Performance.instance.payload(@performance_sent_through)
+      rescue StandardError
+        nil
+      end
+
       def body(part)
         batch, job_runs, dropped = part.values_at(:batch, :job_runs, :dropped)
         payload = {
@@ -329,6 +353,7 @@ module Upstate
           payload["job_runs"] = job_runs.map { |m| {"minute" => m[:minute], "items" => m[:items], "dropped" => m[:dropped]} }
         end
         payload["dropped"] = {"errors" => dropped} if dropped > 0
+        payload["performance"] = part[:performance][:section] if part[:performance]
         payload
       end
 
@@ -349,14 +374,14 @@ module Upstate
 
       # Splits a batch that is too big for one request (once, in half; the job runs and the drop
       # count ride on the first half). Every part gets its own batch_id.
-      def build_parts(batch, job_runs, dropped)
-        part = {batch: batch, job_runs: job_runs, dropped: dropped, id: new_batch_id}
+      def build_parts(batch, job_runs, dropped, performance = nil)
+        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, id: new_batch_id}
         raw = JSON.generate(body(part))
         if (raw.bytesize > MAX_RAW_BYTES || gzip(raw).bytesize > MAX_WIRE_BYTES) && batch.size > 1
           half = batch.size / 2
           [
-            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, id: new_batch_id},
-            {batch: batch.drop(half), job_runs: [], dropped: 0, id: new_batch_id}
+            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, id: new_batch_id},
+            {batch: batch.drop(half), job_runs: [], dropped: 0, performance: nil, id: new_batch_id}
           ]
         else
           [part]
@@ -371,15 +396,31 @@ module Upstate
           # Reporting went off since this flush took the parts: send nothing more.
           return Result.new(false, sent) if @generation != generation
 
+          part = parts[index] = without_performance(part) if part[:performance] && (!Performance.enabled? || part[:performance][:epoch] != Performance.instance.epoch)
+          next if part.nil?
+
           if deliver_once(part) == :retry
             @mutex.synchronize { @pending = parts.drop(index) if @generation == generation }
             return Result.new(true, sent)
           end
           sent += part[:batch].size
           @job_runs_sent_through = part[:job_runs].map { |m| m[:minute_epoch] }.max || @job_runs_sent_through
+          if part[:performance]
+            @performance_sent_through = part[:performance][:through]
+            Performance.instance.release(@performance_sent_through, part[:performance][:section]["samples"].size)
+          end
           return Result.new(false, sent) if paused? # told to stop: the rest is dropped
         end
         Result.new(false, sent)
+      end
+
+      # The performance setting went off while a batch waited for a retry. Its body must not change
+      # under its batch_id, so what else it carries (errors, job runs, the drop count) goes out as a
+      # new batch; a part that carried nothing else is dropped.
+      def without_performance(part)
+        return nil if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero?
+
+        part.merge(performance: nil, id: new_batch_id)
       end
 
       def deliver_once(part)

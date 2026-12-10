@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+- Add performance detail for Signals, set per environment in Upstate. Upstate returns the environment's sampling level (`performance`: off, slowest, above_p95 or all) from the same background check as error reporting (`GET /ingest/v1/app-reports/settings`). While the level is off, which is the default and what a server that predates it answers, the app collects and sends nothing, and the query, template and request subscribers are not installed. It also stays off while Error reporting is off for the environment.
+- With a level on, the app reports per minute, per `Controller#action` and per job class, where the time went: database, views, outbound HTTP and total milliseconds, next to the counts and timing histogram it already sends. They travel in a new `performance` section of the same `POST /ingest/v1/app-reports` batches, with the same `batch_id` retry rules.
+- The slowest request per endpoint per minute can be kept as a sample: its duration, status and up to 8 spans (the longest queries, templates and outbound HTTP calls) with offset, duration and nesting, at most 16 KB. Query text is sent as its shape only: every string, number and bind value is removed, then the existing scrubber runs over it. Templates are named relative to `app/views`. Outbound HTTP is the method and host name only (an IP address is sent as `[ip]`). Which requests become samples follows the level: the slowest few each hour, requests slower than the endpoint's p95, or the slowest of every endpoint every minute (up to three per endpoint in the first 15 minutes after boot).
+- N+1 hints are worked out in the app: a query shape that one request ran five or more times with different bind values is reported as a fingerprint, the query shape (no values), a repeat count, the number of distinct binds and the total milliseconds. The bind values are never sent.
+- Sending follows the error reporter's rules: it never blocks or raises into a request or job, backs off on 429 and 503, stops on 401, and `UPSTATE_ERRORS=0` (or `config.upstate.errors = false`) keeps performance detail off as well. An app that forces errors on (`UPSTATE_ERRORS=1`) now also asks Upstate for the sampling level, and only for that.
+- The health endpoint and its response are unchanged.
+
 ## 0.9.1
 
 - Error reports need one switch, in Upstate. Upgrade, set `UPSTATE_HEALTH_TOKEN`, and turn on **Error reporting** for the environment in Upstate. Within about five minutes the app starts sending; no app setting is needed. Your app captures, queues and sends nothing while Error reporting is off in Upstate.

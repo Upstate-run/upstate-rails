@@ -29,7 +29,7 @@ module Upstate
 
         def call(env)
           # A forked web worker inherits no settings thread: restart it from the request path.
-          Settings.instance.ensure_polling if Errors.auto?
+          Settings.instance.ensure_polling if Errors.possible?
           @app.call(env)
         rescue Exception => e # rubocop:disable Lint/RescueException
           Errors.capture(e, kind: "request", env: env) if Errors.enabled?
@@ -91,7 +91,7 @@ module Upstate
             capture(error, kind: "job", job: payload[:job]) if error
             # A forked worker inherits no thread: (re)start it from the job path.
             Reporter.instance.start if Upstate::Rails.config.role != "web"
-            Settings.instance.ensure_polling if auto?
+            Settings.instance.ensure_polling if possible?
           rescue StandardError
             nil
           end

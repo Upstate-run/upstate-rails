@@ -40,6 +40,59 @@ class SettingsTest < Minitest::Test
     Settings.instance_variable_set(:@instance, settings)
   end
 
+  def test_sampling_level_follows_the_answer_and_defaults_to_off
+    use(@settings)
+    assert_equal :off, @settings.sampling
+    @answers = [[200, {"errors" => "counts", "performance" => "above_p95"}], [200, {"errors" => "counts", "performance" => "all"}],
+      [200, {"errors" => "counts", "performance" => "bogus"}], [200, {"errors" => "counts"}], [200, {"errors" => "details", "performance" => "slowest"}],
+      [200, {"errors" => "off", "performance" => "all"}]]
+    @settings.check!
+    assert_equal :above_p95, @settings.sampling
+    @settings.check!
+    assert_equal :all, @settings.sampling
+    @settings.check!
+    assert_equal :off, @settings.sampling, "an unknown level is off"
+    @settings.check!
+    assert_equal :off, @settings.sampling, "a server that predates the field is off"
+    @settings.check!
+    assert_equal :slowest, @settings.sampling
+    @settings.check!
+    assert_equal :off, @settings.sampling, "a push is refused while Error reporting is off"
+  end
+
+  def test_subscribers_exist_only_while_a_level_is_on
+    use(@settings)
+    @answers = [[200, {"errors" => "counts", "performance" => "all"}], [200, {"errors" => "counts", "performance" => "off"}]]
+    @settings.check!
+    assert Upstate::Rails.instance_variable_get(:@perf_subscribers)
+    @settings.check!
+    assert_nil Upstate::Rails.instance_variable_get(:@perf_subscribers)
+  end
+
+  def test_sampling_turns_off_on_404_and_when_a_push_is_refused_but_a_failed_check_keeps_it
+    use(@settings)
+    @answers = [[200, {"errors" => "counts", "performance" => "all"}], [503, nil], [404, nil]]
+    @settings.check!
+    @settings.check!
+    assert_equal :all, @settings.sampling
+    @settings.check!
+    assert_equal :off, @settings.sampling
+    @answers = [[200, {"errors" => "counts", "performance" => "all"}]]
+    @settings.check!
+    @settings.turn_off!
+    assert_equal :off, @settings.sampling
+  end
+
+  def test_a_forced_on_app_takes_the_sampling_level_but_not_the_errors_answer
+    use(@settings)
+    @config.errors = true
+    @answers = [[200, {"errors" => "counts", "performance" => "all"}]]
+    @settings.check!
+    assert_equal :all, @settings.sampling
+    assert_equal :off, @settings.mode
+    assert Upstate::Rails::Errors.enabled?
+  end
+
   def test_starts_off_and_captures_nothing
     use(@settings)
     with_env(@env) do
@@ -179,6 +232,21 @@ class SettingsTest < Minitest::Test
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
       sleep 0.01 until s.active? || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       assert_equal :counts, s.mode
+    end
+  end
+
+  def test_polling_asks_for_the_sampling_level_unless_the_app_is_forced_off
+    [[true, true], [nil, true], [false, false]].each do |forced, asks|
+      @asked = 0
+      @config.errors = forced
+      s = Settings.new(first_check: 0.01, fetcher: -> { @asked += 1; [200, {"errors" => "counts", "performance" => "all"}] })
+      use(s)
+      with_env(@env) do
+        s.ensure_polling
+        sleep 0.2
+      end
+      asks ? assert_operator(@asked, :>=, 1, "errors=#{forced.inspect}") : assert_equal(0, @asked)
+      s.stop
     end
   end
 

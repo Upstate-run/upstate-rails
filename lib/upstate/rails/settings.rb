@@ -11,7 +11,11 @@ module Upstate
     # `:auto`); a forced-on or forced-off app never asks.
     #
     # `GET /ingest/v1/app-reports/settings` with the health token answers
-    # `{"errors": "off" | "counts" | "details", "check_after": 300}`.
+    # `{"errors": "off" | "counts" | "details", "performance": "off" | "slowest" | "above_p95" | "all",
+    # "check_after": 300}`. `performance` is the environment's sampling level (Signals): how much
+    # per-request time breakdown and slow-request detail this app collects and sends. Missing or
+    # unknown means off, as it does for a server that predates it, and so does `errors: "off"`,
+    # because a push is refused while Error reporting is off.
     #
     # * The answer starts as `:off`. A background thread asks shortly after boot and then every
     #   `check_after` seconds (plus or minus 10%); a request or job never waits for it.
@@ -26,6 +30,7 @@ module Upstate
     class Settings
       PATH = "/ingest/v1/app-reports/settings"
       MODES = %w[off counts details].freeze
+      SAMPLING = %w[slowest above_p95 all].freeze
       DEFAULT_CHECK_AFTER = 300
       MIN_CHECK_AFTER = 60
       MAX_CHECK_AFTER = 3600
@@ -57,7 +62,7 @@ module Upstate
         seconds - spread + rand(0..(2 * spread))
       end
 
-      attr_reader :mode, :failures, :check_after
+      attr_reader :mode, :sampling, :failures, :check_after
 
       def initialize(fetcher: nil, thread: true, first_check: FIRST_CHECK)
         @fetcher = fetcher || method(:fetch)
@@ -89,6 +94,9 @@ module Upstate
       # Turns the answer off until the next check (a push answered `reporting_disabled`).
       def turn_off!
         @mode = :off
+        @sampling = :off
+        Upstate::Rails.detach_performance!
+        Performance.instance.discard!
         Reporter.instance.discard!
       rescue StandardError
         nil
@@ -120,6 +128,7 @@ module Upstate
       def reset_state
         @pid = Process.pid
         @mode = :off
+        @sampling = :off
         @failures = 0
         @check_after = DEFAULT_CHECK_AFTER
         @thread = nil
@@ -148,8 +157,9 @@ module Upstate
       def run
         wait(@first_check)
         until @stopped
-          # `upstate:verify` asks nothing, even if the app booted this thread first.
-          asking = Upstate::Rails.config.errors_mode == :auto && !Upstate::Rails.verifying? && !Settings.verify_task?
+          # `upstate:verify` asks nothing, even if the app booted this thread first. An app that
+          # forces errors on still asks, for the sampling level only; one that turns it off never does.
+          asking = Upstate::Rails.config.errors_mode != :off && !Upstate::Rails.verifying? && !Settings.verify_task?
           delay = asking ? check! : nil
           wait(delay || Settings.jitter(@check_after))
         end
@@ -165,12 +175,14 @@ module Upstate
       def apply(result)
         status, body = result
         if status == 200 && body.is_a?(Hash) && MODES.include?(body["errors"])
-          set_mode(body["errors"].to_sym)
+          set_mode(body["errors"].to_sym) if Upstate::Rails.config.errors_mode == :auto
+          set_sampling(body)
           @failures = 0
           @check_after = clamp_check_after(body["check_after"])
           Settings.jitter(@check_after)
         elsif [401, 403, 404].include?(status)
-          set_mode(:off)
+          set_mode(:off) if Upstate::Rails.config.errors_mode == :auto
+          set_sampling({})
           @failures = 0
           Settings.jitter(REJECTED_WAIT)
         else
@@ -188,6 +200,18 @@ module Upstate
         @mode = mode
         Reporter.instance.discard! if mode == :off && previous != :off
         Reporter.instance.resume! if mode != :off && previous == :off
+      end
+
+      def set_sampling(body)
+        previous = @sampling
+        @sampling = (SAMPLING.include?(body["performance"]) && body["errors"] != "off") ? body["performance"].to_sym : :off
+        if @sampling == :off && previous != :off
+          Upstate::Rails.detach_performance!
+          Performance.instance.discard!
+        elsif @sampling != :off && previous == :off
+          Upstate::Rails.attach_performance!
+          Reporter.instance.start
+        end
       end
 
       def clamp_check_after(value)

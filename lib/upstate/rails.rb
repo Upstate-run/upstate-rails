@@ -70,9 +70,52 @@ module Upstate
         end
       end
 
+      # Time-breakdown subscribers (SQL, templates, outbound HTTP, request and job starts). They
+      # exist only while Upstate's sampling answer for the environment is on, so an app with it off
+      # pays nothing per query. Idempotent; never raises.
+      PERFORMANCE_LOCK = Mutex.new
+
+      def attach_performance!
+        PERFORMANCE_LOCK.synchronize { attach_performance_locked! }
+      end
+
+      def attach_performance_locked!
+        return if @perf_subscribers
+
+        Performance.install_http!
+        notifications = ActiveSupport::Notifications
+        @perf_subscribers = [
+          notifications.subscribe("start_processing.action_controller") { |*| Performance.start_trace(:request) },
+          notifications.subscribe("perform_start.active_job") { |_name, _start, _finish, _id, payload| Performance.start_trace(:job, payload[:job]) },
+          notifications.subscribe("sql.active_record") do |event|
+            trace = Thread.current[Performance::KEY]
+            if trace
+              payload = event.payload
+              trace.sql(payload[:sql], payload[:binds], event.time, event.duration, Performance.dialect_of(payload[:connection])) unless payload[:cached] || Performance::SKIPPED_SQL.include?(payload[:name])
+            end
+          rescue StandardError
+            nil
+          end,
+          notifications.subscribe(/\A(render_template|render_partial|render_layout|render_collection)\.action_view\z/, Performance::RenderSubscriber.new)
+        ]
+      rescue StandardError
+        nil
+      end
+
+      def detach_performance!
+        PERFORMANCE_LOCK.synchronize { detach_performance_locked! }
+      end
+
+      def detach_performance_locked!
+        Array(@perf_subscribers).each { |sub| ActiveSupport::Notifications.unsubscribe(sub) }
+        @perf_subscribers = nil
+        Thread.current[Performance::KEY] = nil
+      end
+
       def unsubscribe!
         ActiveSupport::Notifications.unsubscribe(@subscriber) if @subscriber
         ActiveSupport::Notifications.unsubscribe(@job_subscriber) if @job_subscriber
+        detach_performance!
         @subscriber = nil
         @job_subscriber = nil
       end
@@ -85,11 +128,16 @@ module Upstate
       # worker) emit no such event and are not counted.
       def record_job_event(event)
         payload = event.payload
+        trace = Performance.take_trace(owner: payload[:job]) # always, so an unnamed job cannot leave its trace behind
         name = payload[:job]&.class&.name
         return if name.nil? || name.empty?
 
         error = !payload[:exception].nil? || !payload[:exception_object].nil?
-        job_rollup.record(name, event.duration, 0, error)
+        db = view = http = 0.0
+        if trace
+          db, view, http = Performance.instance.finish(trace, name: name, duration_ms: event.duration, error: error)
+        end
+        job_rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http)
       rescue StandardError
         nil
       end
@@ -99,7 +147,14 @@ module Upstate
       def record_event(event)
         payload = event.payload
         error = action_error?(payload)
-        rollup.record("#{payload[:controller]}##{payload[:action]}", event.duration, payload[:db_runtime], error)
+        name = "#{payload[:controller]}##{payload[:action]}"
+        db = payload[:db_runtime]
+        view = http = 0.0
+        if (trace = Performance.take_trace)
+          db, view, http = Performance.instance.finish(trace, name: name, duration_ms: event.duration, status: payload[:status],
+            db_ms: payload[:db_runtime], view_ms: payload[:view_runtime], error: error)
+        end
+        rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http)
       rescue StandardError
         nil
       end
@@ -125,6 +180,7 @@ require_relative "rails/settings"
 require_relative "rails/errors"
 require_relative "rails/action_store"
 require_relative "rails/action_rollup"
+require_relative "rails/performance"
 require_relative "rails/jobs/solid_queue"
 require_relative "rails/jobs/sidekiq"
 require_relative "rails/jobs/good_job"

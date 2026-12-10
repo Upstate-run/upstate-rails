@@ -58,7 +58,7 @@ module Upstate
       config.after_initialize do
         next unless Upstate::Rails::Errors.possible?
 
-        Upstate::Rails::Settings.instance.active? if Upstate::Rails.config.errors_mode == :auto
+        Upstate::Rails::Settings.instance.ensure_polling
 
         Upstate::Rails::Errors.install!
         reporter = Upstate::Rails::Reporter.instance

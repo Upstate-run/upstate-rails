@@ -21,7 +21,7 @@ The gem adds one endpoint, `GET /upstate/health`. Upstate's host observer reads 
 
 ## What is never sent
 
-No params, URLs or paths, SQL, row data, IP addresses, raw user agents, headers, cookies, job arguments, logs, or traces. By default an error is only a count (a 5xx response or an unhandled exception), and exception classes and messages are not read. Queue names and job class names are sent as described above (code identifiers, never arguments). With error reports turned on, the exception class, a scrubbed message and backtrace frames are sent, as described next.
+No params, URLs or paths, row data, IP addresses, raw user agents, headers, cookies, job arguments or logs. SQL is never sent by default; with [Performance detail](#performance-detail-set-per-environment-in-upstate) turned on, a slow-request sample carries query text with every literal and bind value removed (see below). By default an error is only a count (a 5xx response or an unhandled exception), and exception classes and messages are not read. Queue names and job class names are sent as described above (code identifiers, never arguments). With error reports turned on, the exception class, a scrubbed message and backtrace frames are sent, as described next.
 
 ## Error reports (off by default)
 
@@ -32,7 +32,7 @@ Off until you turn it on in Upstate. Your app captures, queues and sends nothing
 
 Within about five minutes your app starts sending. It asks Upstate in the background (`GET /ingest/v1/app-reports/settings`, with the health token) after boot and then about every five minutes, so turning it off in Upstate stops capture within the same time. Nothing waits on that request.
 
-To keep error reporting off in an app whatever Upstate says, set `UPSTATE_ERRORS=0` (or `config.upstate.errors = false`): nothing is captured and the app never asks. `UPSTATE_ERRORS=1` (or `config.upstate.errors = true`) still forces it on without asking; Upstate still accepts reports only while Error reporting is on for the environment.
+To keep error reporting off in an app whatever Upstate says, set `UPSTATE_ERRORS=0` (or `config.upstate.errors = false`): nothing is captured and the app never asks. `UPSTATE_ERRORS=1` (or `config.upstate.errors = true`) forces error reporting on without asking about it; Upstate still accepts reports only while Error reporting is on for the environment. The app still asks Upstate for the Performance detail level (below).
 
 While Error reporting is on, the gem sends unhandled errors from requests and jobs to `POST /ingest/v1/app-reports` on Upstate (`https://upstate.cloud`, or `UPSTATE_URL`), authenticated with `UPSTATE_HEALTH_TOKEN`, from a background thread. Reports are batched every 10 seconds or 50 errors, gzip-compressed, held in a bounded in-memory queue (oldest dropped first, at most 200 new errors a minute per process). Identical errors (same class, message and top in-app frames) waiting to be sent are folded into one item with a `count`, and over the per-minute limit a repeat of an error already waiting still raises that count, so repeats stay accurate; only a new error over the limit is dropped. Job names are cut to Upstate's rules (letters, digits, `_`, `:`, `#`, `/`, `.` and `-`, no spaces) before they are sent. The reporter never blocks or raises into a request or job. If Upstate refuses the token the reporter stops until the process restarts; if Error reporting is off it retries at most every 10 minutes; on rate limits and outages it backs off.
 
@@ -60,6 +60,24 @@ Rails.application.config.upstate.ignore_exceptions = ["Stripe::CardError"]
 ```
 
 `bin/rails upstate:verify` shows the app switch (auto, on or off). In auto it says the app asks Upstate. It sends and asks nothing.
+
+## Performance detail (set per environment in Upstate)
+
+Where a request's or job's time went, slow-request samples and N+1 hints, shown in Signals in Upstate. Your app collects and sends nothing for it until Upstate says to: the same background check as for error reports (`GET /ingest/v1/app-reports/settings`) returns the environment's **sampling level**, set in the environment's Settings under Monitoring. A level of off, a missing level, or an Upstate that predates it means nothing is collected, and the app does not even subscribe to query or template events. It also needs Error reporting on for the environment, because the detail travels in the same batches. `UPSTATE_ERRORS=0` (or `config.upstate.errors = false`) keeps it off too.
+
+The levels:
+
+- **Slowest**: samples for the slowest few endpoints each hour.
+- **Above p95**: a sample for each endpoint's requests slower than that endpoint's p95 (the default).
+- **All**: the slowest request of every endpoint every minute, and up to three per endpoint in the first 15 minutes after a process boots.
+
+What is sent, in the same batches as error reports (`POST /ingest/v1/app-reports`, a `performance` section):
+
+- Per minute, per `Controller#action` and per job class (the 25 busiest): request or run count, errors, a 12-bucket timing histogram, and milliseconds spent in the database, in views, in outbound HTTP, and in total.
+- At most one sample per endpoint per minute, of the slowest request: its duration and status, and up to 8 spans (the longest queries, templates and outbound HTTP calls) with start offset, duration and nesting. A query is sent as its shape only: every string, number and bind value is removed (`WHERE email = ? AND id IN (?)`), then the message scrubber runs over it. A template is its name inside `app/views`. An outbound HTTP call is the method and host name only (an IP address is sent as `[ip]`), never the path, query, headers or body. A sample is at most 16 KB.
+- N+1 hints: when one request ran the same query shape five or more times with different bind values, a fingerprint of the query shape, the shape itself (no values), how many times it ran, how many distinct binds, and the total milliseconds. The bind values are not sent.
+
+All of it is worked out in your process, so values never leave it. A request or job keeps one small in-memory trace while it runs (spans are capped and the shortest are dropped first). The whole `performance` section is kept under 48 KB per batch.
 
 ## Install
 
