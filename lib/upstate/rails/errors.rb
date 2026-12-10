@@ -149,8 +149,8 @@ module Upstate
           if instance
             ctx["controller_action"] = Scrubber.short("#{instance.class.name}##{instance.action_name}")
           end
-          rid = env["action_dispatch.request_id"].to_s
-          ctx["request_id"] = rid[0, 64] if rid.match?(/\A[\w\-]{1,64}\z/)
+          rid = Tracing.request_id_of(env)
+          ctx["request_id"] = rid if rid
           ctx
         rescue StandardError
           {}
@@ -164,6 +164,8 @@ module Upstate
           ctx["worker"] = worker if worker
           waited = job.instance_variable_get(:@upstate_queue_wait_ms)
           ctx["queue_wait_ms"] = waited if waited.is_a?(Integer)
+          rid = job.instance_variable_get(:@upstate_trace_rid) || Tracing.current_request_id
+          ctx["request_id"] = rid if Tracing.usable_request_id?(rid)
           ctx
         rescue StandardError
           {}

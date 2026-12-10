@@ -112,10 +112,43 @@ module Upstate
         Thread.current[Performance::KEY] = nil
       end
 
+      # Request-tracing subscribers (request and job starts, SQL, outbound HTTP). They exist only
+      # while Upstate has given this project a trace key, so an app without it pays nothing.
+      TRACING_LOCK = Mutex.new
+
+      def attach_tracing!
+        TRACING_LOCK.synchronize do
+          next if @trace_subscribers
+
+          ::Net::HTTP.prepend(Tracing::NetHTTP) unless ::Net::HTTP.ancestors.include?(Tracing::NetHTTP)
+          notifications = ActiveSupport::Notifications
+          @trace_subscribers = [
+            notifications.subscribe("start_processing.action_controller") { |_name, _start, _finish, _id, payload| Tracing.start_request(payload[:request]) },
+            notifications.subscribe("perform_start.active_job") { |_name, _start, _finish, _id, payload| Tracing.start_job(payload[:job]) },
+            notifications.subscribe("sql.active_record", Tracing::SqlSubscriber.new)
+          ]
+        end
+      rescue StandardError
+        nil
+      end
+
+      def detach_tracing!
+        TRACING_LOCK.synchronize do
+          Array(@trace_subscribers).each { |sub| ActiveSupport::Notifications.unsubscribe(sub) }
+          @trace_subscribers = nil
+          Thread.current[Tracing::KEY] = nil
+          Thread.current[Tracing::ORIGIN] = nil
+        end
+      end
+
+      # Forces the current request or job to be traced (never removes a trace). True when traced.
+      def force_trace! = Tracing.force_trace!
+
       def unsubscribe!
         ActiveSupport::Notifications.unsubscribe(@subscriber) if @subscriber
         ActiveSupport::Notifications.unsubscribe(@job_subscriber) if @job_subscriber
         detach_performance!
+        detach_tracing!
         @subscriber = nil
         @job_subscriber = nil
       end
@@ -130,14 +163,15 @@ module Upstate
         payload = event.payload
         trace = Performance.take_trace(owner: payload[:job]) # always, so an unnamed job cannot leave its trace behind
         name = payload[:job]&.class&.name
-        return if name.nil? || name.empty?
-
         error = !payload[:exception].nil? || !payload[:exception_object].nil?
+        named = !(name.nil? || name.empty?)
         db = view = http = 0.0
-        if trace
+        if trace && named
           db, view, http = Performance.instance.finish(trace, name: name, duration_ms: event.duration, error: error)
         end
-        job_rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http)
+        job_rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http) if named
+        Tracing.finish_job(payload[:job], name: named ? name : nil, duration_ms: event.duration, error: error,
+          error_class: error_class_of(payload), sampled: trace&.sampled)
       rescue StandardError
         nil
       end
@@ -155,8 +189,14 @@ module Upstate
             db_ms: payload[:db_runtime], view_ms: payload[:view_runtime], error: error)
         end
         rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http)
+        Tracing.finish_request(name: name, duration_ms: event.duration, error: error, error_class: error_class_of(payload), sampled: trace&.sampled)
       rescue StandardError
         nil
+      end
+
+      # The exception's class name only, never its message.
+      def error_class_of(payload)
+        Array(payload[:exception]).first || payload[:exception_object]&.class&.name
       end
 
       # An action is an error only when its final status is 5xx. For an exception that is the
@@ -181,6 +221,7 @@ require_relative "rails/errors"
 require_relative "rails/action_store"
 require_relative "rails/action_rollup"
 require_relative "rails/performance"
+require_relative "rails/tracing"
 require_relative "rails/jobs/solid_queue"
 require_relative "rails/jobs/sidekiq"
 require_relative "rails/jobs/good_job"

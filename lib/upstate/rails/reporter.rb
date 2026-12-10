@@ -113,6 +113,7 @@ module Upstate
           @queue.clear
           @index.clear
           @pending = nil
+          Tracing.discard!
           @dropped = 0
           @failures = 0
           @retry_at = nil
@@ -174,9 +175,11 @@ module Upstate
             batch, dropped = take_batch
             job_runs = job_runs_payload
             performance = performance_payload
-            return sent if batch.empty? && job_runs.empty? && dropped.zero? && performance.nil?
+            trace_gen = Tracing.generation
+            trace = Tracing.take_section
+            return sent if batch.empty? && job_runs.empty? && dropped.zero? && performance.nil? && trace.nil?
 
-            parts = build_parts(batch, job_runs, dropped, performance)
+            parts = build_parts(batch, job_runs, dropped, performance, trace, trace_gen)
           end
           @pending = nil
           result = deliver(parts, generation)
@@ -200,7 +203,7 @@ module Upstate
 
       # Best-effort final flush when the process exits; bounded to two seconds.
       def flush_at_exit
-        return if paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil?)
+        return if paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && !Tracing.pending?)
 
         # A flush already in flight is left to finish or die with the process.
         flush(deadline: @clock.call.to_f + 2, wait: false)
@@ -253,7 +256,7 @@ module Upstate
 
       # Something may go out: error reporting is on, or Upstate has asked for performance detail.
       def sending?
-        Errors.enabled? || Performance.enabled?
+        Errors.enabled? || Performance.enabled? || Tracing.enabled?
       end
 
       def backing_off?
@@ -354,6 +357,7 @@ module Upstate
         end
         payload["dropped"] = {"errors" => dropped} if dropped > 0
         payload["performance"] = part[:performance][:section] if part[:performance] && part[:performance][:section]
+        payload["trace"] = part[:trace] if part[:trace]
         payload
       end
 
@@ -374,14 +378,14 @@ module Upstate
 
       # Splits a batch that is too big for one request (once, in half; the job runs and the drop
       # count ride on the first half). Every part gets its own batch_id.
-      def build_parts(batch, job_runs, dropped, performance = nil)
-        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, id: new_batch_id}
+      def build_parts(batch, job_runs, dropped, performance = nil, trace = nil, trace_gen = nil)
+        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, id: new_batch_id}
         raw = JSON.generate(body(part))
         if (raw.bytesize > MAX_RAW_BYTES || gzip(raw).bytesize > MAX_WIRE_BYTES) && batch.size > 1
           half = batch.size / 2
           [
-            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, id: new_batch_id},
-            {batch: batch.drop(half), job_runs: [], dropped: 0, performance: nil, id: new_batch_id}
+            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, id: new_batch_id},
+            {batch: batch.drop(half), job_runs: [], dropped: 0, performance: nil, trace: nil, id: new_batch_id}
           ]
         else
           [part]
@@ -395,6 +399,9 @@ module Upstate
         parts.each_with_index do |part, index|
           # Reporting went off since this flush took the parts: send nothing more.
           return Result.new(false, sent) if @generation != generation
+
+          part = parts[index] = without_trace(part) if part[:trace] && (!Tracing.enabled? || part[:trace_gen] != Tracing.generation)
+          next if part.nil?
 
           part = parts[index] = without_performance(part) if part[:performance] && (!Performance.enabled? || part[:performance][:epoch] != Performance.instance.epoch)
           next if part.nil?
@@ -419,12 +426,20 @@ module Upstate
       # performance cursor is kept so those minutes are not collected again. A part that carried
       # nothing else is not sent, but its cursor still advances.
       def without_performance(part)
-        if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero?
+        if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero? && part[:trace].nil?
           advance_performance(part[:performance].merge(section: nil)) # nothing delivered: no quota is used
           return nil
         end
 
         part.merge(performance: {through: part[:performance][:through], epoch: part[:performance][:epoch], section: nil})
+      end
+
+      # Tracing went off while a batch waited for a retry: its steps are not sent. What else it
+      # carries goes out under the same batch_id; a part that carried nothing else is dropped.
+      def without_trace(part)
+        return part.merge(trace: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !part[:dropped].zero? || part[:performance]
+
+        nil
       end
 
       # The minutes up to `through` are done with: remember it and let the collector drop them.

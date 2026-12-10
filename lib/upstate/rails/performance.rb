@@ -79,7 +79,7 @@ module Upstate
       # One request's or job's spans and sums while it runs. Not shared between threads.
       class Trace
         attr_reader :kind, :started, :epoch, :db_ms, :http_ms, :view_ms, :spans, :dropped, :total, :queries
-        attr_accessor :in_http, :parent, :owner
+        attr_accessor :in_http, :parent, :owner, :sampled
 
         # `started` is the wall-clock start (for the sample's timestamp); span offsets come from
         # the monotonic clock, as ActiveSupport's events do.
@@ -600,6 +600,7 @@ module Upstate
         return unless cap
 
         sample = build_sample(trace, kind, name, duration_ms, status, db, view, http, now)
+        trace.sampled = true if sample
         @mutex.synchronize { store_sample(minute, key, sample, duration_ms, now, trace.epoch) } if sample
       end
 

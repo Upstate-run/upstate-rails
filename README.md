@@ -79,6 +79,10 @@ What is sent, in the same batches as error reports (`POST /ingest/v1/app-reports
 
 All of it is worked out in your process, so values never leave it. A request or job keeps one small in-memory trace while it runs (spans are capped and the shortest are dropped first). The whole `performance` section is kept under 48 KB per batch.
 
+## Follow a request (Signals)
+
+Follow a request across your apps and jobs by its request ID; force a trace from code or with a token. In a controller, `upstate_trace only: [:create]` traces those actions, `upstate_trace` in a job class traces its runs, and `Upstate::Rails.force_trace!` traces the current request or job. `config.upstate.trace_propagate_hosts = ["api.internal.example.com"]` lists your own services that should receive the request ID; other hosts never do. `config.upstate.trace_rate_floor` raises the share of requests this app traces, and `config.upstate.trace = false` (or `UPSTATE_TRACE=0`) keeps it off.
+
 ## Install
 
 ```ruby

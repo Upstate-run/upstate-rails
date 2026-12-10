@@ -40,6 +40,16 @@ module Upstate
         app.config.ssl_options = ssl
       end
 
+      # The trace macros exist whether or not tracing is on, so an app can declare them at any
+      # time. They add nothing to a request or job until Upstate gives the project a trace key.
+      initializer "upstate_rails.tracing_macros" do
+        ActiveSupport.on_load(:action_controller) { extend Upstate::Rails::Tracing::ControllerMacro }
+        ActiveSupport.on_load(:active_job) do
+          extend Upstate::Rails::Tracing::JobMacro
+          prepend Upstate::Rails::Tracing::JobMeta
+        end
+      end
+
       # Collect action rollups only when the endpoint is switched on.
       config.after_initialize do
         next if ENV["UPSTATE_HEALTH_TOKEN"].to_s.empty?

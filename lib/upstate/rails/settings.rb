@@ -97,6 +97,7 @@ module Upstate
         @sampling = :off
         Upstate::Rails.detach_performance!
         Performance.instance.discard!
+        Tracing.apply(nil)
         Reporter.instance.discard!
       rescue StandardError
         nil
@@ -177,12 +178,14 @@ module Upstate
         if status == 200 && body.is_a?(Hash) && MODES.include?(body["errors"])
           set_mode(body["errors"].to_sym) if Upstate::Rails.config.errors_mode == :auto
           set_sampling(body)
+          Tracing.apply(body["errors"] == "off" ? nil : body["trace"])
           @failures = 0
           @check_after = clamp_check_after(body["check_after"])
           Settings.jitter(@check_after)
         elsif [401, 403, 404].include?(status)
           set_mode(:off) if Upstate::Rails.config.errors_mode == :auto
           set_sampling({})
+          Tracing.apply(nil)
           @failures = 0
           Settings.jitter(REJECTED_WAIT)
         else

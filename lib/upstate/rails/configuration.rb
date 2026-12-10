@@ -26,7 +26,21 @@ module Upstate
       # always left out).
       attr_accessor :ignore_exceptions
 
+      # Raise the share of requests this app traces above the project's rate (0 to 1). It can only
+      # add traces, never remove one.
+      attr_writer :trace_rate_floor
+      # Hosts that may receive the request ID on outbound Net::HTTP calls. Default: none.
+      attr_writer :trace_propagate_hosts
+      # Name of this app in a followed request. Default: the environment's name in Upstate.
+      attr_accessor :trace_service
+      # false keeps request tracing off in this app, whatever Upstate says. UPSTATE_TRACE=0 too.
+      attr_writer :trace
+
       def initialize
+        @trace = nil
+        @trace_rate_floor = 0.0
+        @trace_propagate_hosts = []
+        @trace_service = nil
         @errors = nil
         @filter_parameters = []
         @ignore_exceptions = []
@@ -54,6 +68,21 @@ module Upstate
       # Forced on, without asking Upstate.
       def errors?
         errors_mode == :on
+      end
+
+      def trace_enabled?
+        return @trace ? true : false unless @trace.nil?
+
+        !FALSY.include?(ENV["UPSTATE_TRACE"].to_s.strip.downcase)
+      end
+
+      def trace_rate_floor
+        floor = @trace_rate_floor
+        floor.is_a?(Numeric) ? floor.to_f.clamp(0.0, 1.0) : 0.0
+      end
+
+      def trace_propagate_hosts
+        Array(@trace_propagate_hosts).filter_map { |h| h.to_s.strip.downcase unless h.to_s.strip.empty? }
       end
 
       def url

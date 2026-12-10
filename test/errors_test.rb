@@ -204,6 +204,16 @@ class ErrorsTest < Minitest::Test
     with_env("UPSTATE_HEALTH_TOKEN" => nil) { refute Upstate::Rails::Errors.capture(raised, kind: "request") }
   end
 
+  def test_request_id_with_dots_colons_and_up_to_128_chars_links_to_its_error
+    with_env(@env) do
+      [["svc.a:req-1", true], ["r" * 128, true], ["r" * 129, false], ["has space", false]].each do |rid, kept|
+        env = Rack::MockRequest.env_for("/posts", "action_dispatch.request_id" => rid)
+        ctx = Upstate::Rails::Errors.request_context(env, raised("x"))
+        assert_equal(kept ? rid : nil, ctx["request_id"], rid)
+      end
+    end
+  end
+
   def test_builds_a_contract_shaped_request_item
     with_env(@env) do
       env = Rack::MockRequest.env_for("/posts/9?token=secret", "HTTP_USER_AGENT" => "Mozilla/5.0 Chrome/1", "action_dispatch.route_uri_pattern" => "/posts/:id(.:format)", "action_dispatch.request_id" => "req-abc")
