@@ -353,7 +353,7 @@ module Upstate
           payload["job_runs"] = job_runs.map { |m| {"minute" => m[:minute], "items" => m[:items], "dropped" => m[:dropped]} }
         end
         payload["dropped"] = {"errors" => dropped} if dropped > 0
-        payload["performance"] = part[:performance][:section] if part[:performance]
+        payload["performance"] = part[:performance][:section] if part[:performance] && part[:performance][:section]
         payload
       end
 
@@ -406,21 +406,31 @@ module Upstate
           sent += part[:batch].size
           @job_runs_sent_through = part[:job_runs].map { |m| m[:minute_epoch] }.max || @job_runs_sent_through
           if part[:performance]
-            @performance_sent_through = part[:performance][:through]
-            Performance.instance.release(@performance_sent_through, part[:performance][:section]["samples"].size)
+            advance_performance(part[:performance])
           end
           return Result.new(false, sent) if paused? # told to stop: the rest is dropped
         end
         Result.new(false, sent)
       end
 
-      # The performance setting went off while a batch waited for a retry. Its body must not change
-      # under its batch_id, so what else it carries (errors, job runs, the drop count) goes out as a
-      # new batch; a part that carried nothing else is dropped.
+      # The performance setting went off while a batch waited for a retry. What else it carries
+      # (errors, job runs, the drop count) goes out under the same batch_id, because the server
+      # deduplicates on it and a lost acknowledgement must not count the errors twice. The
+      # performance cursor is kept so those minutes are not collected again. A part that carried
+      # nothing else is not sent, but its cursor still advances.
       def without_performance(part)
-        return nil if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero?
+        if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero?
+          advance_performance(part[:performance].merge(section: nil)) # nothing delivered: no quota is used
+          return nil
+        end
 
-        part.merge(performance: nil, id: new_batch_id)
+        part.merge(performance: {through: part[:performance][:through], epoch: part[:performance][:epoch], section: nil})
+      end
+
+      # The minutes up to `through` are done with: remember it and let the collector drop them.
+      def advance_performance(performance)
+        @performance_sent_through = performance[:through]
+        Performance.instance.release(@performance_sent_through, performance[:section] ? performance[:section]["samples"].size : 0)
       end
 
       def deliver_once(part)

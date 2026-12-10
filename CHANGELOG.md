@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1
+
+- A report retried after performance detail was switched off keeps its place, so it can't be counted twice.
+
 ## 0.10.0
 
 - Add performance detail for Signals, set per environment in Upstate. Upstate returns the environment's sampling level (`performance`: off, slowest, above_p95 or all) from the same background check as error reporting (`GET /ingest/v1/app-reports/settings`). While the level is off, which is the default and what a server that predates it answers, the app collects and sends nothing, and the query, template and request subscribers are not installed. It also stays off while Error reporting is off for the environment.

@@ -717,7 +717,7 @@ class PerformanceTest < Minitest::Test
     @reporter.flush
     refute @calls[1].key?("performance")
     assert_equal 1, @calls[1]["errors"].size
-    refute_equal @calls[0]["batch_id"], @calls[1]["batch_id"]
+    assert_equal @calls[0]["batch_id"], @calls[1]["batch_id"]
     assert(@calls[2..].all? { |c| c["performance"].nil? || c["performance"]["samples"].empty? })
   end
 
@@ -870,7 +870,29 @@ class PerformanceTest < Minitest::Test
     retry_body = @calls.last
     refute retry_body.key?("performance")
     assert_equal 1, retry_body["errors"].size
-    refute_equal @calls.first["batch_id"], retry_body["batch_id"]
+    assert_equal @calls.first["batch_id"], retry_body["batch_id"]
+  end
+
+  def test_minutes_dropped_with_a_stripped_retry_are_not_resent_when_performance_returns
+    sampling(:all)
+    @reporter.enqueue({"kind" => "request", "class" => "Boom", "message" => "m", "at" => "2026-12-03T10:15:00Z"})
+    run_request(duration_ms: 40)
+    close_minute
+    @responses << Response.new(503, {}, nil)
+    @reporter.flush
+    sampling(:off)
+    Upstate::Rails.config.errors = true
+    @now += 30
+    @reporter.flush
+    refute @calls.last.key?("performance")
+    sampling(:all)
+    run_request(duration_ms: 40)
+    @now += 60
+    @reporter.flush
+    dropped_minute = @calls.first.dig("performance", "endpoints", 0, "minute")
+    assert dropped_minute
+    rows = @calls.last.dig("performance", "endpoints") || []
+    assert_empty rows.select { |r| r["minute"] == dropped_minute }
   end
 
   def test_a_forked_child_starts_clean
