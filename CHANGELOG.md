@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.1
+
+- Slow-request samples carry the request ID, so Upstate can open the full request from a sample.
+
 ## 0.11.0
 
 - Follow a request across your apps and jobs by its request ID. Force a trace from code (`upstate_trace` in a controller or job, `Upstate::Rails.force_trace!`) or with a token. Set `config.upstate.trace_propagate_hosts` to the hosts of your own services that should receive the request ID.

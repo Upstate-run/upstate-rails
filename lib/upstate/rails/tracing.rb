@@ -306,6 +306,19 @@ module Upstate
           end
         end
 
+        # The request ID of the request or job being served, for a slow-request sample; nil when
+        # there is none or it is not usable.
+        # Works with or without tracing configured: the active trace context's ID wins (a forced
+        # job trace uses the job's own ID, whatever inherited metadata says), else the request or
+        # job itself.
+        def current_origin_request_id(origin = Thread.current[ORIGIN])
+          rid = Thread.current[KEY]&.request_id
+          rid = origin_request_id(origin) if !usable_request_id?(rid) && origin
+          usable_request_id?(rid) ? rid : nil
+        rescue StandardError
+          nil
+        end
+
         def job_request_id(job) = job.respond_to?(:job_id) ? job.job_id.to_s : nil
 
         # --- steps ---------------------------------------------------------------------

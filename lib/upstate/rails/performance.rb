@@ -492,14 +492,14 @@ module Upstate
 
       # Ends a trace. Returns [db_ms, view_ms, http_ms] for the rollup. Takes the sampling
       # decision, and keeps the slowest trace per endpoint per minute (and its N+1 hints).
-      def finish(trace, name:, duration_ms:, status: nil, db_ms: nil, view_ms: nil, error: false)
+      def finish(trace, name:, duration_ms:, status: nil, db_ms: nil, view_ms: nil, error: false, request_id: nil)
         db = (db_ms || trace.db_ms).to_f
         view = view_ms.nil? ? trace.view_ms : view_ms.to_f
         http = trace.http_ms
         # A trace that crossed a disable contributes no timings (the counts still count).
         return [db_ms.to_f, 0.0, 0.0] if Performance.level == :off || trace.epoch != epoch
 
-        remember(trace, name, duration_ms.to_f, status, db, view, http)
+        remember(trace, name, duration_ms.to_f, status, db, view, http, request_id)
         [db, view, http]
       rescue StandardError
         [db_ms.to_f, view_ms.to_f, 0.0]
@@ -577,7 +577,7 @@ module Upstate
         @hour_emitted = {}
       end
 
-      def remember(trace, name, duration_ms, status, db, view, http)
+      def remember(trace, name, duration_ms, status, db, view, http, request_id = nil)
         kind = trace.kind
         key = [kind, name]
         now = @clock.call
@@ -599,7 +599,7 @@ module Upstate
         end
         return unless cap
 
-        sample = build_sample(trace, kind, name, duration_ms, status, db, view, http, now)
+        sample = build_sample(trace, kind, name, duration_ms, status, db, view, http, now, request_id)
         trace.sampled = true if sample
         @mutex.synchronize { store_sample(minute, key, sample, duration_ms, now, trace.epoch) } if sample
       end
@@ -728,7 +728,7 @@ module Upstate
         found.sort_by { |h| -h["total_ms"] }.first(MAX_N1_PER_REQUEST)
       end
 
-      def build_sample(trace, kind, name, duration_ms, status, db, view, http, now)
+      def build_sample(trace, kind, name, duration_ms, status, db, view, http, now, request_id = nil)
         kept = trace.spans.max_by(MAX_SPANS) { |s| s[3] }.sort_by { |s| [s[2], -s[3]] }
         spans = kept.each_with_index.map do |(span_kind, span_name, offset, ms, span_dialect), i|
           {"name" => span_text(span_kind, span_name, span_dialect), "kind" => span_kind.to_s, "start_offset_ms" => offset.round(1),
@@ -746,6 +746,7 @@ module Upstate
           "spans" => spans
         }
         sample["status"] = status.to_i if status
+        sample["request_id"] = request_id if Tracing.usable_request_id?(request_id)
         return nil if sample["name"].nil?
 
         while JSON.generate(sample).bytesize > MAX_SAMPLE_BYTES && !sample["spans"].empty?

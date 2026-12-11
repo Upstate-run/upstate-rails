@@ -489,7 +489,7 @@ class TracingTest < Minitest::Test
     first = @calls.first
     assert_equal 1, first["trace"]["schema"]
     assert_equal "request", first["trace"]["steps"].first["kind"]
-    assert_equal "0.11.0", first["reporter"]["version"]
+    assert_equal "0.11.1", first["reporter"]["version"]
     assert first["batch_id"]
     reporter.instance_variable_set(:@retry_at, nil)
     reporter.flush

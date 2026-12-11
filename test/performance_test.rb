@@ -125,6 +125,66 @@ class PerformanceTest < Minitest::Test
     assert_nil Perf.current_trace
   end
 
+  def test_a_sample_carries_the_request_id_when_it_is_usable
+    sampling(:all)
+    trace = Perf.start_trace(:request)
+    Perf.take_trace
+    perf.finish(trace, name: "PostsController#show", duration_ms: 50, status: 200, request_id: "req-1.a:b")
+    trace = Perf.start_trace(:request)
+    Perf.take_trace
+    perf.finish(trace, name: "PostsController#new", duration_ms: 50, status: 200, request_id: "bad id!")
+    trace = Perf.start_trace(:request)
+    Perf.take_trace
+    perf.finish(trace, name: "PostsController#edit", duration_ms: 50, status: 200)
+    close_minute
+    by_name = samples.to_h { |sample| [sample["name"], sample] }
+    assert_equal "req-1.a:b", by_name["PostsController#show"]["request_id"]
+    refute by_name["PostsController#new"].key?("request_id")
+    refute by_name["PostsController#edit"].key?("request_id")
+  end
+
+  def test_the_request_subscriber_sends_the_request_id_of_the_request_being_served
+    Upstate::Rails.subscribe!
+    sampling(:all)
+    request = Struct.new(:env).new({"HTTP_X_REQUEST_ID" => "req-served-1"})
+    n = ActiveSupport::Notifications
+    n.instrument("start_processing.action_controller", controller: "PostsController", action: "show")
+    n.instrument("process_action.action_controller", controller: "PostsController", action: "show", status: 200,
+      db_runtime: 4.0, view_runtime: 10.0, request: request) {}
+    close_minute
+    assert_equal "req-served-1", samples.first["request_id"]
+  end
+
+  def test_an_inline_job_sample_uses_the_enclosing_request_id_not_the_job_id
+    Upstate::Rails.subscribe!
+    sampling(:all)
+    Object.const_set(:ReportJob, Class.new(ActiveJob::Base)) unless defined?(::ReportJob)
+    request = Struct.new(:env).new({"HTTP_X_REQUEST_ID" => "req-outer-1"})
+    Thread.current[Upstate::Rails::Tracing::ORIGIN] = request
+    job = ::ReportJob.new
+    n = ActiveSupport::Notifications
+    n.instrument("perform_start.active_job", job: job)
+    n.instrument("perform.active_job", job: job) { sleep 0.002 }
+    close_minute
+    assert_equal "req-outer-1", samples.find { |s| s["kind"] == "job" }["request_id"]
+  ensure
+    Thread.current[Upstate::Rails::Tracing::ORIGIN] = nil
+  end
+
+  def test_a_job_sample_prefers_the_active_trace_context_over_inherited_metadata
+    Upstate::Rails.subscribe!
+    sampling(:all)
+    job = Struct.new(:job_id).new("job-7")
+    job.instance_variable_set(:@upstate_trace_meta, {"request_id" => "inherited-1"})
+    ctx = Struct.new(:request_id).new("job-7")
+    Thread.current[Upstate::Rails::Tracing::KEY] = ctx
+    assert_equal "job-7", Upstate::Rails::Tracing.current_origin_request_id(job)
+    Thread.current[Upstate::Rails::Tracing::KEY] = nil
+    assert_equal "inherited-1", Upstate::Rails::Tracing.current_origin_request_id(job)
+  ensure
+    Thread.current[Upstate::Rails::Tracing::KEY] = nil
+  end
+
   def test_jobs_get_a_breakdown_and_sample_from_perform_events
     Upstate::Rails.subscribe!
     sampling(:all)

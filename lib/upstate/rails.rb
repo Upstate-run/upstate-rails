@@ -167,7 +167,8 @@ module Upstate
         named = !(name.nil? || name.empty?)
         db = view = http = 0.0
         if trace && named
-          db, view, http = Performance.instance.finish(trace, name: name, duration_ms: event.duration, error: error)
+          db, view, http = Performance.instance.finish(trace, name: name, duration_ms: event.duration, error: error,
+            request_id: Tracing.current_origin_request_id(Thread.current[Tracing::ORIGIN] || payload[:job]))
         end
         job_rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http) if named
         Tracing.finish_job(payload[:job], name: named ? name : nil, duration_ms: event.duration, error: error,
@@ -186,7 +187,8 @@ module Upstate
         view = http = 0.0
         if (trace = Performance.take_trace)
           db, view, http = Performance.instance.finish(trace, name: name, duration_ms: event.duration, status: payload[:status],
-            db_ms: payload[:db_runtime], view_ms: payload[:view_runtime], error: error)
+            db_ms: payload[:db_runtime], view_ms: payload[:view_runtime], error: error,
+            request_id: Tracing.current_origin_request_id(payload[:request] || Thread.current[Tracing::ORIGIN]))
         end
         rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http)
         Tracing.finish_request(name: name, duration_ms: event.duration, error: error, error_class: error_class_of(payload), sampled: trace&.sampled)
