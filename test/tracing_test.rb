@@ -489,7 +489,7 @@ class TracingTest < Minitest::Test
     first = @calls.first
     assert_equal 1, first["trace"]["schema"]
     assert_equal "request", first["trace"]["steps"].first["kind"]
-    assert_equal "0.11.1", first["reporter"]["version"]
+    assert_equal "0.12.0", first["reporter"]["version"]
     assert first["batch_id"]
     reporter.instance_variable_set(:@retry_at, nil)
     reporter.flush
@@ -671,6 +671,129 @@ class TracingTest < Minitest::Test
     refute Tracing.live?(ctx)
     Tracing.emit(ctx, :request, "A#b", 1.0, false, nil)
     assert_empty steps
+  end
+
+  # --- continuing a stored context (queues and inbox tables)
+
+  FIXTURE = {
+    "request_id" => "req-suc305-fixture",
+    "traceparent" => "00-6379ffceceea039076a62910aa39e816-00f067aa0ba902b7-01",
+    "tracestate" => "upstate=k1.3e38ad9e3da8e162f376799ebd9dc4914b882e1b0167da5d76bb150141fda348"
+  }.freeze
+
+  def stored_from_request
+    ctx = traced_context
+    stored = JSON.parse(JSON.generate(Upstate::Rails.trace_context))
+    Thread.current[Tracing::KEY] = nil
+    turn_on(rate: 0.0)
+    [ctx, stored]
+  end
+
+  def test_trace_context_is_empty_when_nothing_is_traced_and_holds_no_secret
+    assert_equal({}, Upstate::Rails.trace_context)
+    traced_context
+    stored = Upstate::Rails.trace_context
+    assert_equal %w[request_id traceparent tracestate], stored.keys.sort
+    refute_includes JSON.generate(stored), SECRET
+  end
+
+  def test_continue_round_trip_joins_the_request_under_the_stored_span
+    ctx, stored = stored_from_request
+    result = Upstate::Rails.continue_trace(stored, name: "IngressDispatch") do
+      assert_equal "req-16", Tracing.current_request_id
+      :done
+    end
+    assert_equal :done, result
+    step = steps.first
+    assert_equal "job", step["kind"]
+    assert_equal "IngressDispatch", step["name"]
+    assert_equal "req-16", step["request_id"]
+    assert_equal ctx.span_id, step["parent_span_id"]
+    assert_nil Tracing.current
+  end
+
+  def test_continue_accepts_the_wrapper_and_symbol_keys
+    ctx, stored = stored_from_request
+    [{"upstate_trace" => stored}, {upstate_trace: stored.transform_keys(&:to_sym)}, stored.transform_keys(&:to_sym)].each do |form|
+      Upstate::Rails.continue_trace(form, name: "W") { nil }
+      assert_equal ctx.span_id, steps.first["parent_span_id"]
+    end
+  end
+
+  def test_continue_records_queries_and_inherits_into_enqueued_jobs
+    _, stored = stored_from_request
+    meta = nil
+    Upstate::Rails.continue_trace(stored, name: "Inbox") do
+      ActiveRecord::Base.connection.execute("SELECT 1")
+      meta = TraceJob.new.serialize["upstate_trace"]
+    end
+    assert_equal "req-16", meta["request_id"]
+    all = steps
+    root = all.find { |s| s["kind"] == "job" }
+    assert_equal root["span_id"], all.find { |s| s["kind"] == "query" }["parent_span_id"]
+    assert_match(/\A00-#{root["trace_id"]}-#{root["span_id"]}-01\z/, meta["traceparent"])
+  end
+
+  def test_continue_ignores_forged_garbage_and_empty_contexts
+    _, stored = stored_from_request
+    bad = [
+      stored.merge("tracestate" => "upstate=k1.#{"0" * 64}"),
+      stored.merge("request_id" => "req-other"),
+      stored.merge("traceparent" => "garbage"),
+      {"request_id" => 5}, "garbage", nil, 42, [], {}
+    ]
+    bad.each do |ctx|
+      assert_equal :ran, Upstate::Rails.continue_trace(ctx, name: "X") { :ran }
+    end
+    assert_empty steps
+  end
+
+  def test_continue_does_nothing_when_tracing_is_off
+    _, stored = stored_from_request
+    Tracing.apply(nil)
+    assert_equal 1, Upstate::Rails.continue_trace(stored, name: "X") { 1 }
+    assert_empty steps
+  end
+
+  def test_continue_never_forces_a_trace_by_itself
+    assert_nil Tracing.current
+    Upstate::Rails.continue_trace({}, name: "X") { assert_nil Tracing.current }
+    assert_nil Tracing.current
+  end
+
+  def test_continue_restores_the_outer_context_when_nested
+    _, stored = stored_from_request
+    outer = Tracing::Context.new("req-outer", :sampled, nil, Tracing.keys)
+    Thread.current[Tracing::KEY] = outer
+    Thread.current[Tracing::ORIGIN] = :outer_origin
+    Upstate::Rails.continue_trace(stored, name: "Inner") do
+      assert_equal "req-16", Tracing.current_request_id
+    end
+    assert_same outer, Tracing.current
+    assert_equal :outer_origin, Thread.current[Tracing::ORIGIN]
+  end
+
+  def test_continue_propagates_exceptions_restores_context_and_marks_the_step
+    _, stored = stored_from_request
+    assert_raises(ArgumentError) do
+      Upstate::Rails.continue_trace(stored, name: "Boom") { raise ArgumentError, "x" }
+    end
+    assert_nil Tracing.current
+    assert_nil Thread.current[Tracing::ORIGIN]
+    step = steps.first
+    assert step["error"]
+    assert_equal "ArgumentError", step["error_class"]
+  end
+
+  def test_cross_language_fixture_verifies_and_matches_our_output
+    Tracing.apply({"rate" => 0.0, "kid" => "k1", "secret" => "0123456789abcdef0123456789abcdef"})
+    keys = Tracing.keys
+    assert_equal [:inherited, "00f067aa0ba902b7"],
+      Tracing.decide(FIXTURE["request_id"], traceparent: FIXTURE["traceparent"], tracestate: FIXTURE["tracestate"], keys: keys)
+    assert_equal FIXTURE["traceparent"], "00-#{Tracing.trace_id(FIXTURE["request_id"])}-00f067aa0ba902b7-01"
+    assert_equal FIXTURE["tracestate"], "upstate=k1.#{Tracing.signature(keys.secret, FIXTURE["request_id"])}"
+    Upstate::Rails.continue_trace(FIXTURE, name: "Fixture") { nil }
+    assert_equal "00f067aa0ba902b7", steps.first["parent_span_id"]
   end
 
   def test_concurrent_key_changes_never_leave_keys_without_subscribers

@@ -471,6 +471,62 @@ module Upstate
           ["upstate=#{keys.kid}.#{signature(keys.secret, request_id)}", *others].first(32).join(",")
         end
 
+        # The current trace as a small JSON-safe map to store with a piece of work, or {} when
+        # nothing is traced. It holds no secret.
+        def context
+          ctx = Thread.current[KEY]
+          (ctx && job_meta(ctx)) || {}
+        rescue StandardError
+          {}
+        end
+
+        # Runs the block as a traced `job` step that continues a stored context. Without a valid
+        # context (or with tracing off) the block just runs. Always restores what was current.
+        def continue(stored, name)
+          ctx = begin
+            continued_context(stored)
+          rescue StandardError
+            nil
+          end
+          return yield unless ctx
+
+          saved_ctx = Thread.current[KEY]
+          saved_origin = Thread.current[ORIGIN]
+          Thread.current[KEY] = ctx
+          Thread.current[ORIGIN] = Object.new if saved_origin.nil? # inline jobs belong to this trace
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          error = nil
+          begin
+            yield
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            error = e
+            raise
+          ensure
+            Thread.current[KEY] = saved_ctx
+            Thread.current[ORIGIN] = saved_origin
+            begin
+              emit(ctx, :job, name.to_s, (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000.0, !error.nil?, error&.class&.name)
+            rescue StandardError
+              nil
+            end
+          end
+        end
+
+        def continued_context(stored)
+          stored = stored["upstate_trace"] || stored[:upstate_trace] || stored if stored.is_a?(Hash)
+          return nil unless stored.is_a?(Hash)
+
+          keys = @keys
+          return nil unless keys && enabled_here?
+
+          get = ->(k) { stored[k] || stored[k.to_sym] }
+          rid = get.call("request_id")
+          decision = decide(rid, traceparent: get.call("traceparent"), tracestate: get.call("tracestate"), keys: keys)
+          return nil unless decision && decision[0] == :inherited
+
+          Context.new(rid, :inherited, decision[1], keys)
+        end
+
         # What an enqueued job carries so the worker can join the trace.
         def job_meta(ctx)
           keys = @keys or return nil

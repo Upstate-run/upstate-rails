@@ -144,6 +144,14 @@ module Upstate
       # Forces the current request or job to be traced (never removes a trace). True when traced.
       def force_trace! = Tracing.force_trace!
 
+      # The current trace as a small map (request_id, traceparent, tracestate) to store with work
+      # that is picked up later, such as an inbox row. {} when nothing is traced.
+      def trace_context = Tracing.context
+
+      # Runs the block as a traced job step that continues a context saved by `trace_context`.
+      # Returns the block's value. Without a valid context the block simply runs.
+      def continue_trace(context, name: "ContinuedTrace", &block) = Tracing.continue(context, name, &block)
+
       def unsubscribe!
         ActiveSupport::Notifications.unsubscribe(@subscriber) if @subscriber
         ActiveSupport::Notifications.unsubscribe(@job_subscriber) if @job_subscriber

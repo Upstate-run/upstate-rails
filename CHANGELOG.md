@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+- Follow a request across a database inbox or custom queue with `Upstate::Rails.trace_context` and `Upstate::Rails.continue_trace`.
+
 ## 0.11.1
 
 - Slow-request samples carry the request ID, so Upstate can open the full request from a sample.

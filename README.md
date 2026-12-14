@@ -83,6 +83,22 @@ All of it is worked out in your process, so values never leave it. A request or 
 
 Follow a request across your apps and jobs by its request ID; force a trace from code or with a token. In a controller, `upstate_trace only: [:create]` traces those actions, `upstate_trace` in a job class traces its runs, and `Upstate::Rails.force_trace!` traces the current request or job. `config.upstate.trace_propagate_hosts = ["api.internal.example.com"]` lists your own services that should receive the request ID; other hosts never do. `config.upstate.trace_rate_floor` raises the share of requests this app traces, and `config.upstate.trace = false` (or `UPSTATE_TRACE=0`) keeps it off.
 
+## Queues and inbox tables
+
+ActiveJob jobs, mailers and Active Storage jobs carry the trace on their own. When work waits somewhere Upstate can't see, such as a database inbox row or a custom queue, store the trace with it and pick it up when you process it, and the whole path shows as one request.
+
+```ruby
+# On write: save the current trace next to the work ({} when the request isn't traced).
+Dispatch.create!(payload: payload, trace_context: Upstate::Rails.trace_context)
+
+# On read: continue it around the processing.
+Upstate::Rails.continue_trace(dispatch.trace_context, name: "IngressDispatch") do
+  process(dispatch) # queries, HTTP calls and jobs enqueued here join the request
+end
+```
+
+It adds one small step per piece of work and counts toward the usual step limit. A missing or unrecognised trace just runs the block as normal, and it never starts a trace on its own.
+
 ## Install
 
 ```ruby
