@@ -21,7 +21,7 @@ module Upstate
       REQUEST_ID = /\A[A-Za-z0-9._:\-]{1,128}\z/
       TRACEPARENT = /\A00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})\z/
       HEADER = "x-upstate-trace"
-      MAX_STEPS = 50
+      MAX_STEPS = 1000
       MAX_BUFFER = 2000 # steps waiting for the reporter
       MAX_BATCH_STEPS = 500
       MAX_BATCH_BYTES = 128 * 1024

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.1
+
+- A traced request now keeps up to 1,000 steps in each app, up from 50.
+
 ## 0.12.0
 
 - Follow a request across a database inbox or custom queue with `Upstate::Rails.trace_context` and `Upstate::Rails.continue_trace`.

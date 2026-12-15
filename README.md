@@ -97,7 +97,7 @@ Upstate::Rails.continue_trace(dispatch.trace_context, name: "IngressDispatch") d
 end
 ```
 
-It adds one small step per piece of work and counts toward the usual step limit. A missing or unrecognised trace just runs the block as normal, and it never starts a trace on its own.
+It adds one small step per piece of work, and each stored step counts as one performance sample. A missing or unrecognised trace just runs the block as normal, and it never starts a trace on its own.
 
 ## Install
 

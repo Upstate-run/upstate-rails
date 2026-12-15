@@ -262,6 +262,7 @@ class TracingTest < Minitest::Test
   end
 
   def test_step_cap_keeps_errors_calls_and_slowest_and_counts_the_rest
+    turn_on(max_steps: 50)
     run_request(headers: inbound("req-16")) do |ctx|
       60.times { |i| ctx.send(:add, 1, :query, "SELECT #{i} FROM t", :postgres, 1.0, i.to_f, nil, nil) }
       ctx.http("GET api.example.com", 1.0, 1.0, "aaaaaaaaaaaaaaaa", nil)
@@ -281,6 +282,15 @@ class TracingTest < Minitest::Test
     turn_on(max_steps: 5)
     run_request(headers: inbound("req-16"), queries: Array.new(10) { "SELECT 1" })
     assert_equal 5, steps.size
+  end
+
+  def test_max_steps_from_settings_is_clamped_to_1000
+    settings = Upstate::Rails::Settings.new(thread: false, fetcher: -> {})
+    block = {"rate" => 0.25, "kid" => "k3a9f01c", "secret" => "s" * 43}
+    settings.send(:apply, [200, {"errors" => "counts", "trace" => block.merge("max_steps" => 500)}])
+    assert_equal 500, Tracing.keys.max_steps
+    settings.send(:apply, [200, {"errors" => "counts", "trace" => block.merge("max_steps" => 5000)}])
+    assert_equal 1000, Tracing.keys.max_steps
   end
 
   def test_partial_step_for_slow_sample_or_error_of_untraced_request
@@ -489,7 +499,7 @@ class TracingTest < Minitest::Test
     first = @calls.first
     assert_equal 1, first["trace"]["schema"]
     assert_equal "request", first["trace"]["steps"].first["kind"]
-    assert_equal "0.12.0", first["reporter"]["version"]
+    assert_equal "0.12.1", first["reporter"]["version"]
     assert first["batch_id"]
     reporter.instance_variable_set(:@retry_at, nil)
     reporter.flush
