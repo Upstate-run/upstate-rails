@@ -508,6 +508,42 @@ class PerformanceTest < Minitest::Test
     %q(SELECT "shops".* FROM "shops" WHERE "name" = 'a`b') => 'SELECT "shops".* FROM "shops" WHERE "name" = ?'
   }.freeze
 
+  BYTEA_HEX_CASES = {
+    %q(INSERT INTO "outbox_messages" ("created_at","channel","payload","channel_hash") VALUES ('2026-01-01 00:00:00', '\x70726f6265', '\x7b2261223a317d', 123)) =>
+      'INSERT INTO "outbox_messages" ("created_at","channel","payload","channel_hash") VALUES (?)',
+    %q(SELECT "t".* FROM "t" WHERE "t"."blob" = '\x') => 'SELECT "t".* FROM "t" WHERE "t"."blob" = ?',
+    %q(SELECT "t".* FROM "t" WHERE "t"."blob" = '\xDEADBEEF01') => 'SELECT "t".* FROM "t" WHERE "t"."blob" = ?'
+  }.freeze
+
+  def test_postgres_bytea_hex_literals_are_normalised
+    BYTEA_HEX_CASES.each do |sql, expected|
+      out = Perf.normalize_sql(sql, :postgres)
+      assert_equal expected, out, sql
+      refute_includes out, "'"
+      refute_includes out, "\\"
+      refute_match(/(?<![A-Za-z0-9_])\d/, out)
+    end
+  end
+
+  def test_bytea_hex_lookalikes_and_other_backslashes_stay_withheld
+    [
+      %q(SELECT * FROM t WHERE a = '\x7g'),
+      %q(SELECT * FROM t WHERE a = '\x41\'),
+      %q(SELECT * FROM t WHERE a = E'\x41'),
+      %q(SELECT * FROM t WHERE a = '\x41' AND b = 'q\'' ),
+      %q(SELECT * FROM t WHERE a = 'it''\x41'),
+      %q(SELECT * FROM t WHERE a = 'x\'),
+      %q(SELECT * FROM t WHERE a = '\''),
+      %q(SELECT * FROM t WHERE a = 1 \ 2),
+      %q(SELECT * FROM t WHERE a = '\x41' \ b)
+    ].each do |sql|
+      assert_equal "[query withheld]", Perf.normalize_sql(sql, :postgres), sql
+    end
+    %i[mysql sqlite].each do |d|
+      assert_equal "[query withheld]", Perf.normalize_sql(%q(SELECT * FROM t WHERE a = '\x41'), d), d.to_s
+    end
+  end
+
   def test_postgres_brackets_hashes_and_backticks_in_literals_are_normalised
     PG_BRACKET_CASES.each do |sql, expected|
       out = Perf.normalize_sql(sql, :postgres)

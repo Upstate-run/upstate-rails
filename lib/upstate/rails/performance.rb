@@ -315,6 +315,10 @@ module Upstate
         def scan_sql(sql, dialect)
           s = sql.to_s.scrub("?")
           s = s.byteslice(0, 4096).scrub("") if s.bytesize > 4096
+          # A bytea hex literal ('\x41..') cannot be misread in either standard_conforming_strings
+          # mode: the backslash is followed only by `x` and hex digits, so it never escapes a quote.
+          # It is replaced first, on PostgreSQL only; any other backslash still withholds.
+          s = s.gsub(BYTEA_HEX_LITERAL, "?") if dialect == :postgres
           # Raw-input gate: a `$` that is not a `$<digits>` placeholder, a backslash or any
           # non-ASCII character could be the start of a quoting form this scanner does not know.
           return WITHHELD if s.match?(/\$(?!\d)|\\|[^\x00-\x7f]/)
@@ -345,6 +349,10 @@ module Upstate
           s = s.gsub(PLACEHOLDER_LIST, "?").gsub(/\s+/, " ").strip
           safe_output?(s) ? s : WITHHELD
         end
+
+        # A quote not preceded by a word character, quote or backslash (so not E'..', x'..' or an
+        # escaped quote), then `\x`, hex digits only, and the closing quote.
+        BYTEA_HEX_LITERAL = /(?<![A-Za-z0-9_$'\\])'\\x[0-9A-Fa-f]*'(?!')/
 
         DATA_STATEMENT = /\A\s*\(*\s*(?:select|insert|update|delete|with|merge)(?![A-Za-z0-9_])/i
 
