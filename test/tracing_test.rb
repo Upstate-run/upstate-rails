@@ -5,6 +5,7 @@ require "zlib"
 require "stringio"
 
 class TracingTest < Minitest::Test
+  Perf = Upstate::Rails::Performance
   Tracing = Upstate::Rails::Tracing
   SECRET = "test-secret-do-not-use-0123456789"
   Response = Struct.new(:status, :headers, :body)
@@ -200,6 +201,66 @@ class TracingTest < Minitest::Test
     yield ctx if block_given?
     Tracing.finish_request(name: "PostsController#show", duration_ms: 200.4, error: error, error_class: error ? "NoMethodError" : nil, sampled: false, **finish)
     ctx
+  end
+
+  MORE_TEXT_SQL = "SELECT cafe\u00e9 FROM users WHERE name = 'a' AND id = 7"
+
+  def query_steps_for(sql)
+    run_request(headers: inbound("req-more"), queries: [sql])
+    steps.select { |s| s["kind"] == "query" }
+  end
+
+  def test_withheld_query_step_names_its_reason_and_default_stays_strict
+    step = query_steps_for(MORE_TEXT_SQL).first
+    assert_equal "[query withheld]", step["name"]
+    assert_equal "unclear_quoting", step["withheld"]
+    refute step.key?("shown_more")
+  end
+
+  def test_project_switch_shows_more_query_text_and_says_so
+    turn_on(more_query_text: true)
+    step = query_steps_for(MORE_TEXT_SQL).first
+    assert_equal "SELECT cafe\u00e9 FROM users WHERE name = ? AND id = ?", step["name"]
+    assert_equal "project", step["shown_more"]
+    refute step.key?("withheld")
+  end
+
+  def test_app_config_switch_shows_more_query_text_and_wins_the_label
+    Upstate::Rails.config.trace_more_query_text = true
+    turn_on(more_query_text: true)
+    assert_equal "app", query_steps_for(MORE_TEXT_SQL).first["shown_more"]
+  ensure
+    Upstate::Rails.config.trace_more_query_text = nil
+  end
+
+  def test_a_statement_the_default_rule_already_shows_carries_no_flag_when_loose
+    turn_on(more_query_text: true)
+    step = query_steps_for("SELECT * FROM posts WHERE id = 42").first
+    assert_equal "SELECT * FROM posts WHERE id = ?", step["name"]
+    refute step.key?("shown_more")
+  end
+
+  def test_looser_rule_still_withholds_what_it_cannot_make_safe
+    turn_on(more_query_text: true)
+    assert_equal "not_a_query", query_steps_for("SET application_name = 'x'").first["withheld"]
+    assert_equal "multiple_statements", query_steps_for("SELECT 1; SELECT 2").first["withheld"]
+    ["SELECT [a'b], 'clinical notes'", "SELECT 'a' -- it's 'clinical notes'"].each do |sql|
+      %i[postgres postgres_scs mysql sqlite].each do |dialect|
+        text, = Perf.step_text(sql, dialect, :app)
+        refute_match(/clinical/, text, "#{dialect}: #{sql}")
+      end
+    end
+    dollar = query_steps_for("SELECT foo$a$, 'x$a$ secret notes'").first
+    assert_equal "[query withheld]", dollar["name"]
+    assert_equal "[query withheld]", Perf.step_text("SELECT foo$a$, 'x$a$ secret notes'", :postgres_scs, :app)[0]
+    assert_equal "[query withheld]", Perf.step_text("SELECT foo$a$, 'x$a$ secret notes'", :mysql, :app)[0]
+    escaped = query_steps_for("SELECT * FROM t WHERE a = 'x' AND b = E'x\\'secret'").first
+    assert_equal "[query withheld]", escaped["name"]
+    refute_match(/secret/, JSON.generate(escaped))
+    scs = Perf.step_text("SELECT * FROM t WHERE b = E'x\\'secret'", :postgres_scs, :project)
+    assert_equal ["[query withheld]", "unclear_quoting", nil], scs
+    shown = Perf.step_text("SELECT caf\u00e9 FROM t WHERE b = 'a\\b'", :postgres_scs, :app)
+    assert_equal ["SELECT caf\u00e9 FROM t WHERE b = ?", nil, :app], shown
   end
 
   def test_untraced_request_makes_a_decision_and_nothing_else
@@ -499,7 +560,7 @@ class TracingTest < Minitest::Test
     first = @calls.first
     assert_equal 1, first["trace"]["schema"]
     assert_equal "request", first["trace"]["steps"].first["kind"]
-    assert_equal "0.12.5", first["reporter"]["version"]
+    assert_equal "0.12.6", first["reporter"]["version"]
     assert first["batch_id"]
     reporter.instance_variable_set(:@retry_at, nil)
     reporter.flush

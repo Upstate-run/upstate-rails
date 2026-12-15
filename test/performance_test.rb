@@ -540,6 +540,17 @@ class PerformanceTest < Minitest::Test
     assert_equal "[query withheld]", Perf.normalize_sql(sql, :mysql)
   end
 
+  def test_a_semicolon_inside_a_string_or_comment_is_not_a_second_statement
+    %i[postgres mysql sqlite postgres_scs].each do |dialect|
+      assert_equal "SELECT * FROM posts WHERE body = ?", Perf.normalize_sql("SELECT * FROM posts WHERE body = 'a&nbsp;b; c'", dialect), dialect.to_s
+      assert_equal "SELECT * FROM posts WHERE id = ? ;", Perf.normalize_sql("SELECT * FROM posts WHERE id = 1 ;", dialect), dialect.to_s
+      assert_equal "[query withheld]", Perf.normalize_sql("SELECT 1; SET application_name = 'y'", dialect), dialect.to_s
+      assert_equal "[query withheld]", Perf.normalize_sql("SELECT 'a;b'; SET application_name = 'y'", dialect), dialect.to_s
+      refute_match(/secret/, Perf.normalize_sql("SELECT * FROM t WHERE a = 'x;secret' AND b = 'y'", dialect))
+    end
+    assert_equal "SELECT * FROM t WHERE a = ?", Perf.normalize_sql("SELECT * FROM t WHERE a = 7 /* a; b */", :postgres)
+  end
+
   def test_escape_and_unicode_forms_and_bare_backslashes_stay_withheld_with_standard_conforming_strings
     [
       %q(SELECT * FROM t WHERE a = E'\'' AND b = 'secret'),
@@ -905,7 +916,7 @@ class PerformanceTest < Minitest::Test
 
   def test_a_statement_with_a_semicolon_in_it_is_withheld
     assert_equal "[query withheld]", Perf.sql_text("SELECT 1; SET application_name = secretvalue", :postgres)
-    assert_equal "[query withheld]", Perf.sql_text("SELECT 'a;b'", :postgres)
+    assert_equal "SELECT ?", Perf.sql_text("SELECT 'a;b'", :postgres), "a semicolon inside a string is not a second statement"
     refute_equal "[query withheld]", Perf.sql_text("SELECT 1;", :postgres)
     refute_equal "[query withheld]", Perf.sql_text("SELECT 1 ;  ", :postgres)
   end

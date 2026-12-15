@@ -33,7 +33,7 @@ module Upstate
       TWO_53 = 9_007_199_254_740_992.0
 
       # The project's keys. The inspect output never shows a secret.
-      Keys = Struct.new(:rate, :kid, :secret, :previous, :max_steps, :max_age) do
+      Keys = Struct.new(:rate, :kid, :secret, :previous, :max_steps, :max_age, :more_query_text) do
         def secret_of(kid)
           return secret if kid == self.kid
 
@@ -337,13 +337,26 @@ module Upstate
           root["dropped"] = ctx.dropped
           steps << root
           ctx.steps.sort_by { |s| s[4] }.each do |prio, skind, sname, dialect, start, ms, span, eclass|
+            withheld = shown_more = nil
             text = case skind
-            when :query then Performance.sql_text(sname, dialect)
+            when :query
+              text, withheld, shown_more = Performance.step_text(sname, dialect, query_rule)
+              text
             else Scrubber.short(Performance.http_name(*sname.to_s.split(" ", 2)), 200)
             end
-            steps << step(ctx, span || span_id, ctx.span_id, skind, text, now - (mono - start), ms, prio >= 3, eclass)
+            built = step(ctx, span || span_id, ctx.span_id, skind, text, now - (mono - start), ms, prio >= 3, eclass)
+            built["withheld"] = withheld if withheld
+            built["shown_more"] = shown_more.to_s if shown_more
+            steps << built
           end
           push(steps, ctx.generation)
+        end
+
+        # nil (the default rule), :app or :project: which switch turned on the looser query rule.
+        def query_rule
+          return :app if Upstate::Rails.config.trace_more_query_text?
+
+          :project if keys&.more_query_text
         end
 
         def step(ctx, span, parent, kind, name, at, ms, error, error_class)
@@ -558,7 +571,7 @@ module Upstate
           Array(block["previous"]).first(1).each do |entry|
             previous[entry["kid"]] = entry["secret"] if entry.is_a?(Hash) && valid_key?(entry["kid"], entry["secret"])
           end
-          Keys.new(rate, kid, secret.dup.freeze, previous.freeze, integer(block["max_steps"], 1, MAX_STEPS, MAX_STEPS), integer(block["force_token_max_age"], 60, 3600, 3600)).freeze
+          Keys.new(rate, kid, secret.dup.freeze, previous.freeze, integer(block["max_steps"], 1, MAX_STEPS, MAX_STEPS), integer(block["force_token_max_age"], 60, 3600, 3600), block["more_query_text"] == true).freeze
         end
 
         def valid_key?(kid, secret)

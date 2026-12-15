@@ -35,6 +35,9 @@ module Upstate
       attr_accessor :trace_service
       # false keeps request tracing off in this app, whatever Upstate says. UPSTATE_TRACE=0 too.
       attr_writer :trace
+      # true shows more query text in traces. Upstate's project setting can turn it on too; either
+      # one is enough. Literal values are still replaced.
+      attr_writer :trace_more_query_text
 
       def initialize
         @trace = nil
@@ -74,6 +77,10 @@ module Upstate
         return @trace ? true : false unless @trace.nil?
 
         !FALSY.include?(ENV["UPSTATE_TRACE"].to_s.strip.downcase)
+      end
+
+      def trace_more_query_text?
+        @trace_more_query_text == true
       end
 
       def trace_rate_floor

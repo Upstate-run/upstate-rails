@@ -317,6 +317,18 @@ module Upstate
           scan_sql(sql, dialect)
         end
 
+        # [text, reason]: the reason is nil when the statement is shown, otherwise why it is withheld.
+        # `loose` is the opt-in looser rule: it drops the non-ASCII input check and allows non-ASCII
+        # letters in identifiers (every literal is still replaced; the ambiguity, `$`, backslash,
+        # single-statement and output checks still apply).
+        def scan_sql_reason(sql, dialect, loose = false)
+          dialect ||= Performance.dialect
+          return [WITHHELD, "unknown_database"] unless LITERALS.key?(dialect) || dialect == :postgres_scs
+
+          reason = catch(:withheld) { return [scan_sql!(sql, dialect, loose), nil] }
+          [WITHHELD, reason]
+        end
+
         # The same scan for an unknown dialect, used only to tell statement shapes apart locally
         # (a hash that is never sent).
         def shape_text(sql, dialect)
@@ -326,12 +338,17 @@ module Upstate
         # `:postgres_scs` is PostgreSQL on a connection that reports standard_conforming_strings
         # on: a backslash inside a plain '..' literal is an ordinary character there.
         def scan_sql(sql, dialect)
+          catch(:withheld) { return scan_sql!(sql, dialect, false) }
+          WITHHELD
+        end
+
+        def scan_sql!(sql, dialect, loose)
           scs = dialect == :postgres_scs
           dialect = :postgres if scs
           s = sql.to_s.scrub("?")
           # Relaxed mode lets non-ASCII text reach the regexps, which are UTF-8.
-          return WITHHELD if scs && !s.ascii_only? && s.encoding != Encoding::UTF_8
-          return WITHHELD if scs && s.bytesize > 4096
+          throw :withheld, "unclear_quoting" if (scs || loose) && !s.ascii_only? && s.encoding != Encoding::UTF_8
+          throw :withheld, "unclear_quoting" if scs && s.bytesize > 4096
 
           s = s.byteslice(0, 4096).scrub("") if s.bytesize > 4096
           # A bytea hex literal ('\x41..') cannot be misread in either standard_conforming_strings
@@ -343,27 +360,31 @@ module Upstate
           # With standard_conforming_strings on, backslashes and non-ASCII are allowed in the input
           # only so the literal scan can remove them with the literal that holds them; whatever is
           # left outside a literal fails the output gate below.
-          return WITHHELD if s.match?(scs ? /\$(?!\d)/ : /\$(?!\d)|\\|[^\x00-\x7f]/)
+          # The looser rule drops the non-ASCII check only. A `$` that is not a placeholder still
+          # withholds (it can join an identifier and a quoted value into a false delimiter), and so
+          # does a backslash unless standard_conforming_strings is on (it can escape a quote).
+          raw_gate = if loose
+            scs ? /\$(?!\d)/ : /\$(?!\d)|\\/
+          else
+            scs ? /\$(?!\d)/ : /\$(?!\d)|\\|[^\x00-\x7f]/
+          end
+          throw :withheld, "unclear_quoting" if raw_gate && s.match?(raw_gate)
           # The setting is read after the statement ran. A statement that can change it (SET,
           # set_config) may have been parsed in the other mode, so it is never relaxed.
-          return WITHHELD if scs && s.match?(MODE_CHANGE)
+          throw :withheld, "unclear_quoting" if scs && s.match?(MODE_CHANGE)
 
-          s = strip_edge_comments(s, scs)
-          return WITHHELD unless s
+          s = strip_edge_comments(s, scs && !loose)
+          throw :withheld, "unclear_quoting" unless s
           # Statement-type allowlist: only data statements carry text. SET, SHOW, PRAGMA, CALL,
           # transaction control, EXPLAIN, DDL and anything unrecognised can hold bare values
           # (`SET application_name = x`) that no literal scan would find.
-          return WITHHELD unless s.match?(DATA_STATEMENT)
-
-          # One statement at most: any `;` other than a single trailing one withholds the text
-          # (`SELECT 1; SET application_name = x`). Inside quotes too, which is the safe side.
-          return WITHHELD if s.sub(/;\s*\z/, "").include?(";")
+          throw :withheld, "not_a_query" unless s.match?(DATA_STATEMENT)
 
           # Fail closed. Dialects disagree on how comments, brackets, backticks and control
           # characters interact with quotes, and a wrong guess leaves a literal in the text. So a
           # statement that has a quote and also anything one dialect could read differently is
           # withheld whole, rather than guessed at.
-          return WITHHELD if ambiguous?(s, dialect)
+          throw :withheld, "unclear_quoting" if ambiguous?(s, dialect)
 
           escape_form = false
           s = s.gsub(LITERALS.fetch(dialect)) do |m|
@@ -383,10 +404,16 @@ module Upstate
             else "?"
             end
           end
-          return WITHHELD if escape_form
+          throw :withheld, "unclear_quoting" if escape_form
+
+          # One statement at most. Strings and comments are already gone, so a `;` inside quotes
+          # (`'&nbsp;'`) is not counted; any other `;` but a single trailing one withholds the text
+          # (`SELECT 1; SET application_name = x`).
+          throw :withheld, "multiple_statements" if s.sub(/;\s*\z/, "").include?(";")
 
           s = s.gsub(PLACEHOLDER_LIST, "?").gsub(/\s+/, " ").strip
-          safe_output?(s) ? s : WITHHELD
+          throw :withheld, "unsafe_output" unless safe_output?(s, loose)
+          s
         end
 
         MODE_CHANGE = /set_config|standard_conforming_strings|\breset\b|\bdiscard\b/i
@@ -425,6 +452,8 @@ module Upstate
         # must still pass this gate, and digits and quotes never do.
         # No quote, backtick, dollar sign, backslash or non-ASCII character may remain otherwise.
         SAFE_OUTPUT = /\A(?:[A-Za-z_?\s(),.;*=<>!+\-\/%|&^~:@\[\]]|[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*"|`[A-Za-z_][A-Za-z0-9_]*`|\[[A-Za-z_][A-Za-z0-9_]*\])*\z/
+        # The looser rule allows non-ASCII letters in identifiers; nothing else changes.
+        SAFE_OUTPUT_LOOSE = Regexp.new(SAFE_OUTPUT.source.gsub("A-Za-z") { "\\p{L}" }.gsub("0-9") { "\\p{N}" }.force_encoding(Encoding::UTF_8), Regexp::FIXEDENCODING)
 
         # A leading or trailing comment with plain text in it (the usual query-tag comment) reads the
         # same on every dialect, so it can go without ruling the statement ambiguous.
@@ -466,8 +495,26 @@ module Upstate
           sql.include?("'") || sql.gsub(PLAIN_DOUBLE_QUOTED, "").include?('"')
         end
 
-        def safe_output?(text)
+        def safe_output?(text, loose = false)
+          return text.match?(SAFE_OUTPUT_LOOSE) && !text.match?(/(?<![\p{L}\p{N}_])\d/) if loose
+
           text.ascii_only? && text.match?(SAFE_OUTPUT) && !text.match?(/(?<![A-Za-z0-9_])\d/)
+        end
+
+        # The query text for one trace step: [name, withheld reason, shown_more]. `loose` is nil, or
+        # :project / :app for the switch that turned the looser rule on. `shown_more` is that same
+        # value when the text is shown only because of it.
+        def step_text(sql, dialect, loose)
+          sql_cache(:step, [dialect, loose], 256)[sql] ||= begin
+            text, reason = scan_sql_reason(sql, dialect, !loose.nil?)
+            text = Scrubber.message(text) unless reason
+            if reason.nil? && !safe_output?(text, !loose.nil?)
+              text = WITHHELD
+              reason = "unsafe_output"
+            end
+            shown_more = loose if loose && reason.nil? && scan_sql_reason(sql, dialect, false)[1]
+            [text.freeze, reason, shown_more].freeze
+          end
         end
 
         # One bounded cache per kind and dialect, keyed by statement text.
