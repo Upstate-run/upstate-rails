@@ -295,6 +295,18 @@ class ReporterTest < Minitest::Test
     refute errors.find { |e| e["class"] == "Boom2" }.key?("count")
   end
 
+  def test_identical_errors_from_different_actions_or_workers_stay_separate
+    with_ctx = ->(ctx) { frames_item(1).merge("context" => ctx) }
+    2.times { @reporter.enqueue(with_ctx.call("controller_action" => "A#one")) }
+    @reporter.enqueue(with_ctx.call("controller_action" => "B#two"))
+    @reporter.enqueue(with_ctx.call("worker" => "SomeJob"))
+    @reporter.enqueue(with_ctx.call("worker" => "OtherJob"))
+    assert_equal 4, @reporter.queue_size
+    @reporter.flush
+    counts = @calls.first["errors"].map { |e| e["count"] }
+    assert_equal [2, nil, nil, nil], counts
+  end
+
   def test_over_the_cap_a_waiting_error_still_counts_and_a_new_one_is_dropped
     200.times { |i| @reporter.enqueue(frames_item(i)) }
     30.times { @reporter.enqueue(frames_item(7)) }

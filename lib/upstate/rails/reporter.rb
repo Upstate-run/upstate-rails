@@ -58,7 +58,7 @@ module Upstate
       end
 
       # Never blocks, never raises. Drops the oldest item when full. An error identical to one
-      # still waiting (same kind, class, scrubbed message and top in-app frames) adds to that
+      # still waiting (same kind, class, scrubbed message, action or worker, and top in-app frames) adds to that
       # item's `count` instead of taking a slot, also past the per-minute cap, so repeats stay
       # honest; only a new error over the cap is dropped (and counted in `dropped`).
       #
@@ -280,7 +280,8 @@ module Upstate
         all = Array(item["frames"]).select { |f| f.is_a?(Hash) }
         in_app = all.select { |f| f["in_app"] == true }
         frames = (in_app.empty? ? all : in_app).first(KEY_FRAMES)
-        [item["kind"], item["class"], item["message"], item["at"].to_s[0, 13], frames.map { |f| [f["path"], f["fn"] || f["label"], f["line"]] }]
+        ctx = item["context"].is_a?(Hash) ? item["context"] : {}
+        [item["kind"], item["class"], item["message"], item["at"].to_s[0, 13], ctx["controller_action"], ctx["worker"], frames.map { |f| [f["path"], f["fn"] || f["label"], f["line"]] }]
       end
 
       def item_count(item)

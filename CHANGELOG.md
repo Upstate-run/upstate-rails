@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.7
+
+- Errors from different endpoints are no longer merged.
+
 ## 0.12.6
 
 - New option to show more query text in traces.
