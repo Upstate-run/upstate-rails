@@ -333,7 +333,7 @@ module Upstate
           # characters interact with quotes, and a wrong guess leaves a literal in the text. So a
           # statement that has a quote and also anything one dialect could read differently is
           # withheld whole, rather than guessed at.
-          return WITHHELD if ambiguous?(s)
+          return WITHHELD if ambiguous?(s, dialect)
 
           s = s.gsub(LITERALS.fetch(dialect)) do |m|
             if m.start_with?("-", "#", "/*") then " "
@@ -348,11 +348,30 @@ module Upstate
 
         DATA_STATEMENT = /\A\s*\(*\s*(?:select|insert|update|delete|with|merge)(?![A-Za-z0-9_])/i
 
-        AMBIGUITY_MARKERS = %r{--|/\*|\*/|#|`|\[|\$[^\d\s]|[\r\f\v\x00-\x08\x0e-\x1f]}
+        # `#`, backtick and `[` open a comment or a quoted name only on MySQL and SQLite. On
+        # PostgreSQL they are ordinary characters inside a string literal (`'[]'`, `'#tag'`), and
+        # the PostgreSQL literal scan already handles every quoting form it has. Outside a
+        # literal they still make a PostgreSQL statement ambiguous, except `[` in a balanced
+        # `ARRAY[...]` (array syntax), because a malformed statement could otherwise be read two ways.
+        AMBIGUITY_MARKERS = {
+          postgres: %r{--|/\*|\*/|\$[^\d\s]|[\r\f\v\x00-\x08\x0e-\x1f]},
+          mysql: %r{--|/\*|\*/|#|`|\[|\$[^\d\s]|[\r\f\v\x00-\x08\x0e-\x1f]},
+          sqlite: %r{--|/\*|\*/|#|`|\[|\$[^\d\s]|[\r\f\v\x00-\x08\x0e-\x1f]}
+        }.freeze
+        POSTGRES_LITERAL = /'(?:[^']|'')*'/
+        POSTGRES_OUTSIDE_LITERAL = /#|`/
+        # A PostgreSQL array, checked as a whole once literals are marked `?`: elements are `?`,
+        # numbers, placeholders, null/true/false, parenthesised values or nested arrays, each with
+        # optional `::type` casts, separated by commas. Anything else inside the brackets (a bare
+        # word, two values with no comma) means the quotes did not line up the way the statement
+        # was written (`ARRAY[1'b], '::x'`), so the array is not trusted and the statement is withheld.
+        POSTGRES_ARRAY = /ARRAY\s*(?<arr>\[\s*(?:(?<e>(?:\(\s*\g<e>\s*\)|\?|-?\d[\d.]*|\$\d+|null|true|false|\g<arr>)(?:\s*::\s*[a-z_]\w*(?:\s+(?:varying|precision))?)*)(?:\s*,\s*\g<e>)*)?\s*\])/i
         PLAIN_DOUBLE_QUOTED = /"[A-Za-z_][A-Za-z0-9_$]*"/
         # Output gate: ASCII identifiers, `?`, operators and punctuation, and plain quoted names.
+        # Bare brackets are allowed for PostgreSQL array syntax (`ARRAY[?, ?]`): what is inside them
+        # must still pass this gate, and digits and quotes never do.
         # No quote, backtick, dollar sign, backslash or non-ASCII character may remain otherwise.
-        SAFE_OUTPUT = /\A(?:[A-Za-z_?\s(),.;*=<>!+\-\/%|&^~:@]|[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*"|`[A-Za-z_][A-Za-z0-9_]*`|\[[A-Za-z_][A-Za-z0-9_]*\])*\z/
+        SAFE_OUTPUT = /\A(?:[A-Za-z_?\s(),.;*=<>!+\-\/%|&^~:@\[\]]|[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*"|`[A-Za-z_][A-Za-z0-9_]*`|\[[A-Za-z_][A-Za-z0-9_]*\])*\z/
 
         # A leading or trailing comment with plain text in it (the usual query-tag comment) reads the
         # same on every dialect, so it can go without ruling the statement ambiguous.
@@ -372,8 +391,21 @@ module Upstate
           sql.sub(LEADING_COMMENT, "").sub(TRAILING_BLOCK_COMMENT, "").sub(TRAILING_LINE_COMMENT, "")
         end
 
-        def ambiguous?(sql)
-          return false unless sql.match?(AMBIGUITY_MARKERS)
+        # `#` or a backtick outside a literal, or a `[` outside a well-formed `ARRAY[...]`.
+        def postgres_marked_outside_literal?(sql)
+          # A literal leaves a `?`, so the text on either side cannot join into one token.
+          bare = sql.gsub(POSTGRES_LITERAL, "?")
+          # A quote left over is an unterminated literal: brackets near it cannot be trusted.
+          return true if bare.include?("'") && bare.include?("[")
+
+          bare.match?(POSTGRES_OUTSIDE_LITERAL) ||
+            bare.gsub(POSTGRES_ARRAY, "").include?("[")
+        end
+
+        def ambiguous?(sql, dialect)
+          marked = sql.match?(AMBIGUITY_MARKERS.fetch(dialect)) ||
+            (dialect == :postgres && postgres_marked_outside_literal?(sql))
+          return false unless marked
 
           sql.include?("'") || sql.gsub(PLAIN_DOUBLE_QUOTED, "").include?('"')
         end

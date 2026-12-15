@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.3
+
+- Database query text now shows in traces for more queries.
+
 ## 0.12.2
 
 - Database query text now shows in traces for more apps.

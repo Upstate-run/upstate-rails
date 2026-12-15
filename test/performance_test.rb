@@ -501,6 +501,46 @@ class PerformanceTest < Minitest::Test
     assert_equal base, Perf.normalize_sql('SELECT "accounts".* FROM "accounts" LIMIT 1 /*application:Shop*/', :postgres)
   end
 
+  PG_BRACKET_CASES = {
+    %q(SELECT "shops".* FROM "shops" WHERE "shops"."tags" = '[]') => 'SELECT "shops".* FROM "shops" WHERE "shops"."tags" = ?',
+    %q(SELECT COUNT(*) FROM "shops" WHERE "note" NOT LIKE '[x%') => 'SELECT COUNT(*) FROM "shops" WHERE "note" NOT LIKE ?',
+    %q(SELECT "shops".* FROM "shops" WHERE "name" = '#tag') => 'SELECT "shops".* FROM "shops" WHERE "name" = ?',
+    %q(SELECT "shops".* FROM "shops" WHERE "name" = 'a`b') => 'SELECT "shops".* FROM "shops" WHERE "name" = ?'
+  }.freeze
+
+  def test_postgres_brackets_hashes_and_backticks_in_literals_are_normalised
+    PG_BRACKET_CASES.each do |sql, expected|
+      out = Perf.normalize_sql(sql, :postgres)
+      assert_equal expected, out, sql
+      refute_includes out, "'"
+      refute_match(/(?<![A-Za-z0-9_])\d/, out)
+      assert_equal expected, Perf.sql_text(sql, :postgres)
+    end
+  end
+
+  def test_the_same_statements_stay_withheld_on_mysql_and_sqlite
+    PG_BRACKET_CASES.each_key do |sql|
+      %i[mysql sqlite].each do |d|
+        assert_equal "[query withheld]", Perf.normalize_sql(sql, d), "#{d}: #{sql}"
+      end
+    end
+  end
+
+  def test_postgres_array_syntax_is_kept_without_values
+    sql = %q(INSERT INTO "events" ("name") VALUES ('a') ON CONFLICT ("name") WHERE ((name)::text = ANY (ARRAY[('first_one'::character varying)::text, ('second_two'::character varying)::text])))
+    out = Perf.normalize_sql(sql, :postgres)
+    assert_equal 'INSERT INTO "events" ("name") VALUES (?) ON CONFLICT ("name") WHERE ((name)::text = ANY (ARRAY[(?::character varying)::text, (?::character varying)::text]))', out
+    refute_includes out, "'"
+    refute_match(/(?<![A-Za-z0-9_])\d/, out)
+    assert_equal "[query withheld]", Perf.normalize_sql(%q(SELECT ARRAY['a'] WHERE x = '#a'), :sqlite)
+    assert_equal "SELECT ARRAY [?]", Perf.normalize_sql("SELECT ARRAY ['a']", :postgres)
+    assert_equal "SELECT ARRAY[[?], [?]]", Perf.normalize_sql("SELECT ARRAY[['a'], ['b']]", :postgres)
+    ["SELECT [a'b], 'sEcReT'", "SELECT ARRAY[[a'b], 'sEcReT']", "SELECT ARRAY[a'b], 'sEcReT', 'x]'", "SELECT ARRAY[::text'b], 'sEcReT', 'x]'", "SELECT ARRAY[1'b], 'sEcReT', 'x]'", "SELECT ARRAY[1'b], '::clinical_record', ']'", "SELECT ARRAY[1'b], 'true', ']'", "SELECT ARRAY['b], '::clinical_record]'", "SELECT ARRAY[a'b], 'sEcReT', 'x]', '[x'", "SELECT ARRAY['a'], [b'c], 'sEcReT'", "SELECT `a'b`, 'sEcReT'", "SELECT 1 # c'\n, 'sEcReT'"].each do |bad|
+      assert_equal "[query withheld]", Perf.normalize_sql(bad, :postgres), bad
+    end
+    assert_equal "[query withheld]", Perf.normalize_sql("SELECT ARRAY[1] -- a\nWHERE x = 'v'", :postgres)
+  end
+
   def test_sqlcommenter_comments_with_unsafe_values_stay_withheld
     ["a*/b", "a\\b", 'a"b', "a/b", "a''b", "a'b'c", "a' 'b"].each do |v|
       out = Perf.normalize_sql(%(SELECT * FROM t WHERE id = 1 /*application='#{v}'*/))
