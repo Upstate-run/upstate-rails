@@ -525,6 +525,102 @@ class PerformanceTest < Minitest::Test
     end
   end
 
+  SCS_JOB_INSERT = %q(INSERT INTO "jobs" ("class_name", "arguments", "queue_name") VALUES ('BroadcastJob', '{"html":"<div class=\"x\">caf\u00e9</div>"}', 'default') RETURNING "id")
+
+  def test_standard_conforming_strings_lets_backslash_and_non_ascii_literals_normalise
+    sql = SCS_JOB_INSERT.gsub("\\u00e9", "\u00e9")
+    out = Perf.normalize_sql(sql, :postgres_scs)
+    assert_equal 'INSERT INTO "jobs" ("class_name", "arguments", "queue_name") VALUES (?) RETURNING "id"', out
+    refute_includes out, "'"
+    refute_includes out, "\\"
+    assert out.ascii_only?
+    refute_match(/(?<![A-Za-z0-9_])\d/, out)
+    assert_equal out, Perf.sql_text(sql, :postgres_scs)
+    assert_equal "[query withheld]", Perf.normalize_sql(sql, :postgres)
+    assert_equal "[query withheld]", Perf.normalize_sql(sql, :mysql)
+  end
+
+  def test_escape_and_unicode_forms_and_bare_backslashes_stay_withheld_with_standard_conforming_strings
+    [
+      %q(SELECT * FROM t WHERE a = E'\'' AND b = 'secret'),
+      %q(SELECT * FROM t WHERE a = e'\'' OR b = 'secret'),
+      %q(SELECT * FROM t WHERE a = E'plain'),
+      %q(SELECT U&'\x41'),
+      %q(SELECT $1E'\'', 'clinical_notes'),
+      %q(SELECT "a\b" FROM t),
+      %q(SELECT set_config('standard_conforming_strings', 'on', false), 'a\'b', 'clinical_notes'),
+      %q(SELECT * FROM t WHERE a = 'x' /* \ */),
+      %q(SELECT * FROM t WHERE a = U&'d\0061t' ),
+      %q(SELECT * FROM t WHERE a = u&'plain'),
+      %q(SELECT U&"d\0061t" FROM t),
+      %q(SELECT * FROM t WHERE a = 1 \ 2),
+      %q(SELECT * FROM t WHERE a = 'x' \ 'secret'),
+      "SELECT \u00e9 FROM t",
+      "SELECT * FROM t WHERE \u00e9 = 'x'",
+      "SELECT * FROM t WHERE a = $a$sec\u00e9ret$a$"
+    ].each do |sql|
+      assert_equal "[query withheld]", Perf.normalize_sql(sql, :postgres_scs), sql
+    end
+  end
+
+  def test_keywords_ending_in_e_are_not_escape_prefixes_and_quoted_names_may_be_non_ascii
+    assert_equal "SELECT DATE?", Perf.normalize_sql("SELECT DATE'2026-12-15'", :postgres_scs)
+    assert_equal "SELECT * FROM t WHERE a LIKE?", Perf.normalize_sql("SELECT * FROM t WHERE a LIKE'x\\y'", :postgres_scs)
+    assert_equal "SELECT ? FROM t", Perf.normalize_sql("SELECT \"caf\u00e9\" FROM t", :postgres_scs)
+  end
+
+  def test_statements_that_can_change_the_mode_are_not_relaxed
+    long = "SELECT 'a\\'b', 'clinical_notes', '#{"x" * 5000}', set_config('standard_conforming_strings', 'on', false)"
+    assert_equal :postgres, Perf.checked_dialect(long, :postgres_scs)
+    assert_equal :postgres_scs, Perf.checked_dialect("SELECT 'a\\b'", :postgres_scs)
+    assert_equal :postgres, Perf.checked_dialect("SELECT 'a\\'b', 'n'; RESET ALL", :postgres_scs)
+    assert_equal :postgres, Perf.checked_dialect("SELECT 'a\\'b'; SELECT 1", :postgres_scs)
+    assert_equal :postgres_scs, Perf.checked_dialect("SELECT 'a\\b';", :postgres_scs)
+    assert_equal :mysql, Perf.checked_dialect(long, :mysql)
+    assert_equal "[query withheld]", Perf.normalize_sql("SELECT 'x', '#{"y" * 5000}'", :postgres_scs)
+  end
+
+  def test_non_utf8_non_ascii_sql_is_withheld_not_raised_in_relaxed_mode
+    sql = "SELECT * FROM t WHERE a = '\u00e9'".encode("ISO-8859-1")
+    assert_equal "[query withheld]", Perf.normalize_sql(sql, :postgres_scs)
+    assert_equal "[query withheld]", Perf.normalize_sql(sql.b, :postgres_scs)
+  end
+
+  def test_random_literals_with_quotes_and_backslashes_never_leak_with_standard_conforming_strings
+    rng = Random.new(42)
+    alphabet = ["a", "Z", "q", "7", "'", "''", "\\", "\u00e9", " ", "\"", "x", ";", "-", "/", "*", "$", "E", "&"]
+    400.times do
+      body = Array.new(rng.rand(1..12)) { alphabet[rng.rand(alphabet.size)] }.join
+      secret = "s3cr3t#{rng.rand(1000)}"
+      sql = %(SELECT * FROM t WHERE a = '#{body.gsub("'", "''")}' AND b = '#{secret}')
+      escaped = body.gsub("'", "''")
+      [sql, %(INSERT INTO t (a) VALUES ('#{escaped}'), ('#{secret}'))].each do |q|
+        out = Perf.normalize_sql(q, :postgres_scs)
+        refute_includes out, secret, q
+        next if out == "[query withheld]"
+
+        assert out.ascii_only?, q
+        refute_match(/['\\]|(?<![A-Za-z0-9_])\d/, out, q)
+      end
+    end
+  end
+
+  def test_dialect_of_reads_standard_conforming_strings_from_the_connection
+    klass = Class.new do
+      def initialize(value) = (@raw = Struct.new(:v) { def parameter_status(_) = v }.new(value))
+      attr_reader :raw
+      def raw_connection = @raw
+    end
+    Object.const_set(:PostgreSQLAdapterProbe, klass) unless Object.const_defined?(:PostgreSQLAdapterProbe)
+    assert_equal :postgres_scs, Perf.dialect_of(PostgreSQLAdapterProbe.new("on"))
+    assert_equal :postgres, Perf.dialect_of(PostgreSQLAdapterProbe.new("off"))
+    assert_equal :postgres, Perf.dialect_of(PostgreSQLAdapterProbe.new(nil))
+    sticky = PostgreSQLAdapterProbe.new("off")
+    assert_equal :postgres, Perf.dialect_of(sticky)
+    sticky.raw.v = "on"
+    assert_equal :postgres, Perf.dialect_of(sticky), "a connection seen off is never relaxed"
+  end
+
   def test_bytea_hex_lookalikes_and_other_backslashes_stay_withheld
     [
       %q(SELECT * FROM t WHERE a = '\x7g'),

@@ -600,6 +600,7 @@ module Upstate
           @sql_t0 = nil
           return unless sql.is_a?(String)
 
+          dialect = Performance.checked_dialect(sql, dialect)
           sql = sql.byteslice(0, MAX_RAW_SQL_BYTES).scrub("") if sql.bytesize > MAX_RAW_SQL_BYTES
           ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0
           add(error_class ? 3 : 1, :query, sql, dialect, t0, ms, nil, error_class)

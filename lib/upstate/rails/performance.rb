@@ -104,6 +104,7 @@ module Upstate
         # `start` is a monotonic time in seconds, `ms` the duration in milliseconds.
         def sql(sql, binds, start, ms, dialect = nil)
           @db_ms += ms
+          dialect = Performance.checked_dialect(sql, dialect)
           if sql.is_a?(String) && sql.bytesize > MAX_RAW_SQL_BYTES
             sql = sql.byteslice(0, MAX_RAW_SQL_BYTES).scrub("")
           end
@@ -297,11 +298,21 @@ module Upstate
           trace.is_a?(Inert) ? nil : trace
         end
 
+        # Run on the whole statement, before any truncation: a statement that can change the quoting
+        # mode is never relaxed.
+        def checked_dialect(sql, dialect)
+          return dialect unless dialect == :postgres_scs && sql.is_a?(String)
+
+          (sql.match?(MODE_CHANGE) || sql.match?(/;(?!\s*\z)/)) ? :postgres : dialect
+        rescue StandardError
+          :postgres
+        end
+
         # SQL with every literal and bind removed: no values can remain in the result.
         def normalize_sql(sql, dialect = nil)
           dialect ||= Performance.dialect
           # An unknown dialect gets no text at all: its quoting rules (q'(..)', U&'..') are not ours.
-          return WITHHELD unless LITERALS.key?(dialect)
+          return WITHHELD unless LITERALS.key?(dialect) || dialect == :postgres_scs
 
           scan_sql(sql, dialect)
         end
@@ -309,21 +320,36 @@ module Upstate
         # The same scan for an unknown dialect, used only to tell statement shapes apart locally
         # (a hash that is never sent).
         def shape_text(sql, dialect)
-          scan_sql(sql, LITERALS.key?(dialect) ? dialect : :sqlite)
+          scan_sql(sql, (LITERALS.key?(dialect) || dialect == :postgres_scs) ? dialect : :sqlite)
         end
 
+        # `:postgres_scs` is PostgreSQL on a connection that reports standard_conforming_strings
+        # on: a backslash inside a plain '..' literal is an ordinary character there.
         def scan_sql(sql, dialect)
+          scs = dialect == :postgres_scs
+          dialect = :postgres if scs
           s = sql.to_s.scrub("?")
+          # Relaxed mode lets non-ASCII text reach the regexps, which are UTF-8.
+          return WITHHELD if scs && !s.ascii_only? && s.encoding != Encoding::UTF_8
+          return WITHHELD if scs && s.bytesize > 4096
+
           s = s.byteslice(0, 4096).scrub("") if s.bytesize > 4096
           # A bytea hex literal ('\x41..') cannot be misread in either standard_conforming_strings
           # mode: the backslash is followed only by `x` and hex digits, so it never escapes a quote.
           # It is replaced first, on PostgreSQL only; any other backslash still withholds.
-          s = s.gsub(BYTEA_HEX_LITERAL, "?") if dialect == :postgres
+          s = s.gsub(BYTEA_HEX_LITERAL, "?") if dialect == :postgres && !scs
           # Raw-input gate: a `$` that is not a `$<digits>` placeholder, a backslash or any
           # non-ASCII character could be the start of a quoting form this scanner does not know.
-          return WITHHELD if s.match?(/\$(?!\d)|\\|[^\x00-\x7f]/)
+          # With standard_conforming_strings on, backslashes and non-ASCII are allowed in the input
+          # only so the literal scan can remove them with the literal that holds them; whatever is
+          # left outside a literal fails the output gate below.
+          return WITHHELD if s.match?(scs ? /\$(?!\d)/ : /\$(?!\d)|\\|[^\x00-\x7f]/)
+          # The setting is read after the statement ran. A statement that can change it (SET,
+          # set_config) may have been parsed in the other mode, so it is never relaxed.
+          return WITHHELD if scs && s.match?(MODE_CHANGE)
 
-          s = strip_edge_comments(s)
+          s = strip_edge_comments(s, scs)
+          return WITHHELD unless s
           # Statement-type allowlist: only data statements carry text. SET, SHOW, PRAGMA, CALL,
           # transaction control, EXPLAIN, DDL and anything unrecognised can hold bare values
           # (`SET application_name = x`) that no literal scan would find.
@@ -339,16 +365,35 @@ module Upstate
           # withheld whole, rather than guessed at.
           return WITHHELD if ambiguous?(s, dialect)
 
+          escape_form = false
           s = s.gsub(LITERALS.fetch(dialect)) do |m|
+            if scs
+              # E'..' and U&'..' / U&".." read backslashes as escapes: never trusted. Outside a
+              # plain '..' literal a backslash is never allowed, nor is non-ASCII outside a literal
+              # or quoted name (comments included); what is left outside tokens fails the output gate.
+              at = Regexp.last_match.begin(0)
+              window = s[[at - 3, 0].max...at]
+              escape_form = true if window.match?(UNICODE_ESCAPE_PREFIX) || (m.start_with?("'") && window.match?(ESCAPE_STRING_PREFIX))
+              escape_form = true if m.start_with?("-", "#", "/*") && m.match?(/\\|[^\x00-\x7f]/)
+              escape_form = true if m.start_with?('"') && m.include?("\\")
+            end
             if m.start_with?("-", "#", "/*") then " "
             elsif m.start_with?('"') && dialect == :postgres && m.match?(PLAIN_IDENTIFIER) then m
             elsif m.start_with?("`", "[") && m.match?(PLAIN_QUOTED_NAME) then m
             else "?"
             end
           end
+          return WITHHELD if escape_form
+
           s = s.gsub(PLACEHOLDER_LIST, "?").gsub(/\s+/, " ").strip
           safe_output?(s) ? s : WITHHELD
         end
+
+        MODE_CHANGE = /set_config|standard_conforming_strings|\breset\b|\bdiscard\b/i
+        # An `E` or `U&` just before a quote, unless it ends a word of letters (DATE, LIKE). A digit or `$`
+        # before it (`$1E'..'`) is not trusted.
+        ESCAPE_STRING_PREFIX = /(?:\A|[^\p{L}_])[Ee]\z/
+        UNICODE_ESCAPE_PREFIX = /(?:\A|[^\p{L}_])[Uu]&\z/
 
         # A quote not preceded by a word character, quote or backslash (so not E'..', x'..' or an
         # escaped quote), then `\x`, hex digits only, and the closing quote.
@@ -395,8 +440,11 @@ module Upstate
         TRAILING_BLOCK_COMMENT = Regexp.new("\\s*/\\*#{COMMENT_BODY}\\*/\\s*;?\\s*\\z")
         TRAILING_LINE_COMMENT = /\s*--[ \t][^\r\n'"\\]*\z/
 
-        def strip_edge_comments(sql)
-          sql.sub(LEADING_COMMENT, "").sub(TRAILING_BLOCK_COMMENT, "").sub(TRAILING_LINE_COMMENT, "")
+        # Nil when `strict` and a removed comment held a backslash or non-ASCII character.
+        def strip_edge_comments(sql, strict = false)
+          [LEADING_COMMENT, TRAILING_BLOCK_COMMENT, TRAILING_LINE_COMMENT].reduce(sql) do |text, rx|
+            text.sub(rx) { |m| return nil if strict && m.match?(/\\|[^\x00-\x7f]/); "" }
+          end
         end
 
         # `#` or a backtick outside a literal, or a `[` outside a well-formed `ARRAY[...]`.
@@ -463,9 +511,25 @@ module Upstate
           return nil unless connection
 
           @connection_dialects ||= {}
-          @connection_dialects[connection.class] ||= classify(connection.class.name.to_s)
+          dialect = (@connection_dialects[connection.class] ||= classify(connection.class.name.to_s))
+          dialect == :postgres && standard_conforming_strings?(connection) ? :postgres_scs : dialect
         rescue StandardError
           nil
+        end
+
+        # libpq tracks the server's standard_conforming_strings setting on every connection, so
+        # this is a read of the client's copy: no query. Unknown or off is false.
+        # A connection seen with the setting anything but on stays unrelaxed for good: a statement
+        # prepared while it was off may still run after it is switched on.
+        def standard_conforming_strings?(connection)
+          return false if connection.instance_variable_get(:@upstate_scs_off)
+
+          raw = connection.instance_variable_get(:@raw_connection) || connection.raw_connection
+          on = raw.respond_to?(:parameter_status) && raw.parameter_status("standard_conforming_strings") == "on"
+          connection.instance_variable_set(:@upstate_scs_off, true) unless on
+          on
+        rescue StandardError
+          false
         end
 
         def classify(adapter)
