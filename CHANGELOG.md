@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.2
+
+- Database query text now shows in traces for more apps.
+
 ## 0.12.1
 
 - A traced request now keeps up to 1,000 steps in each app, up from 50.

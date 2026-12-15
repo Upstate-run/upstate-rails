@@ -356,8 +356,16 @@ module Upstate
 
         # A leading or trailing comment with plain text in it (the usual query-tag comment) reads the
         # same on every dialect, so it can go without ruling the statement ambiguous.
-        LEADING_COMMENT = %r{\A\s*/\*[^'"\\/*]*\*/\s*}
-        TRAILING_BLOCK_COMMENT = %r{\s*/\*[^'"\\/*]*\*/\s*;?\s*\z}
+        #
+        # The body is plain text or single-quoted values of plain text (sqlcommenter format, such as
+        # `/*application='App',action='create'*/`). A value holding a quote, backslash, slash or
+        # star does not match, so the statement is still withheld. Stripping only removes text, and
+        # what remains still goes through the literal scan and the output gate. The body cannot
+        # contain `/*`, so a match cannot begin inside an earlier string literal and still end the
+        # statement.
+        COMMENT_BODY = %q{(?:[^'"\\/*]*+|\s*[A-Za-z0-9_.~%-]+='[^'"\\/*]*'(?:\s*,\s*[A-Za-z0-9_.~%-]+='[^'"\\/*]*')*+\s*)}
+        LEADING_COMMENT = Regexp.new("\\A\\s*/\\*#{COMMENT_BODY}\\*/\\s*")
+        TRAILING_BLOCK_COMMENT = Regexp.new("\\s*/\\*#{COMMENT_BODY}\\*/\\s*;?\\s*\\z")
         TRAILING_LINE_COMMENT = /\s*--[ \t][^\r\n'"\\]*\z/
 
         def strip_edge_comments(sql)

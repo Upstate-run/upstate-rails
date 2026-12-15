@@ -492,6 +492,32 @@ class PerformanceTest < Minitest::Test
     assert_equal({"PostsController#show" => true, "Other#x" => false}, by_name)
   end
 
+  def test_sqlcommenter_tag_comments_are_stripped
+    base = 'SELECT "accounts".* FROM "accounts" LIMIT ?'
+    assert_equal base, Perf.normalize_sql(%q(SELECT "accounts".* FROM "accounts" LIMIT 1 /*application='Shop'*/), :postgres)
+    assert_equal base, Perf.normalize_sql(%q(SELECT "accounts".* FROM "accounts" LIMIT 1 /*application='Shop',controller='hooks',action='create'*/), :postgres)
+    assert_equal base, Perf.normalize_sql(%q(/*action='x',job='Y'*/ SELECT "accounts".* FROM "accounts" LIMIT 1), :postgres)
+    assert_equal base, Perf.normalize_sql(%q(SELECT "accounts".* FROM "accounts" LIMIT 1 /*application='Shop'*/;), :postgres)
+    assert_equal base, Perf.normalize_sql('SELECT "accounts".* FROM "accounts" LIMIT 1 /*application:Shop*/', :postgres)
+  end
+
+  def test_sqlcommenter_comments_with_unsafe_values_stay_withheld
+    ["a*/b", "a\\b", 'a"b', "a/b", "a''b", "a'b'c", "a' 'b"].each do |v|
+      out = Perf.normalize_sql(%(SELECT * FROM t WHERE id = 1 /*application='#{v}'*/))
+      assert_equal "[query withheld]", out
+    end
+  end
+
+  def test_string_literal_holding_a_fake_comment_does_not_leak
+    secret = "sEcReT"
+    ["SELECT '/*a=''b''*/'", "SELECT '/*a=''#{secret}''*/'", "SELECT '#{secret}' /*a='b'*/ , '/*x='"].each do |sql|
+      out = Perf.normalize_sql(sql)
+      refute_includes out, secret
+      refute_includes out, "''b''"
+    end
+    assert_includes ["SELECT ?", "[query withheld]"], Perf.normalize_sql("SELECT '/*a=''b''*/'")
+  end
+
   def test_other_quoting_forms_are_removed_or_the_text_is_withheld
     secret = "visit " + "notes"
     assert_equal "[query withheld]", Perf.normalize_sql("SELECT $$#{secret}$$")
