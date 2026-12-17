@@ -41,7 +41,9 @@ class HealthTest < Minitest::Test
   def test_version_precedence
     with_env("APP_VERSION" => "v1", "KAMAL_VERSION" => "k1") { assert_equal "v1", Upstate::Rails::Health.call[1][:version] }
     with_env("APP_VERSION" => nil, "KAMAL_VERSION" => "k1") { assert_equal "k1", Upstate::Rails::Health.call[1][:version] }
-    with_env("APP_VERSION" => "", "KAMAL_VERSION" => nil) { assert_equal "unknown", Upstate::Rails::Health.call[1][:version] }
+    with_env("APP_VERSION" => nil, "KAMAL_VERSION" => nil, "REVISION" => " r9 ") { assert_equal "r9", Upstate::Rails::Health.call[1][:version] }
+    with_env("UPSTATE_REVISION" => "u1", "APP_VERSION" => "v1", "REVISION" => "r9") { assert_equal "u1", Upstate::Rails::Health.call[1][:version] }
+    with_env("APP_VERSION" => "", "KAMAL_VERSION" => nil, "REVISION" => nil, "UPSTATE_REVISION" => nil) { assert_equal "unknown", Upstate::Rails::Health.call[1][:version] }
   end
 
   def test_pending_migrations_true_then_false

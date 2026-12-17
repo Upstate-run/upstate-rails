@@ -50,12 +50,26 @@ class ReporterTest < Minitest::Test
     refute body.key?("job_runs")
   end
 
-  def test_body_version_prefers_kamal_version
-    with_env("KAMAL_VERSION" => "abc1234", "APP_VERSION" => "other") do
+  def test_body_version_follows_the_documented_order
+    names = %w[UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION]
+    names.each_with_index do |name, i|
+      env = names.to_h { |n| [n, nil] }.merge(names[i..].to_h { |n| [n, "from-#{n}"] })
+      env[names[i]] = "  from-#{name}  "
+      with_env(env) do
+        @calls.clear
+        @reporter.enqueue(item)
+        @reporter.flush
+      end
+      assert_equal "from-#{name}", @calls.first["version"]
+    end
+  end
+
+  def test_body_version_only_revision_set
+    with_env("UPSTATE_REVISION" => nil, "APP_VERSION" => "", "KAMAL_VERSION" => nil, "REVISION" => "abc123") do
       @reporter.enqueue(item)
       @reporter.flush
     end
-    assert_equal "abc1234", @calls.first["version"]
+    assert_equal "abc123", @calls.first["version"]
   end
 
   def test_batches_of_fifty_and_queue_is_bounded_dropping_oldest

@@ -160,7 +160,7 @@ module Upstate
       def health_check(status, body)
         parsed = JSON.parse(body.join)
         if status == 200 && parsed["schema"] == Health::SCHEMA
-          Check.new(name: "health response", status: "ok", detail: "Schema #{Health::SCHEMA}, application version #{parsed["version"].inspect} (APP_VERSION or KAMAL_VERSION).")
+          Check.new(name: "health response", status: "ok", detail: "Schema #{Health::SCHEMA}, application version #{parsed["version"].inspect} (from UPSTATE_REVISION, APP_VERSION, KAMAL_VERSION or REVISION).")
         elsif status == 503
           Check.new(name: "health response", status: "failed", detail: "The database is not answering (503).",
             action: "Fix database connectivity for this environment; the reporter will then answer 200.")

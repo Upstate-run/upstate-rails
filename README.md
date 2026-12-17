@@ -6,7 +6,7 @@ The gem adds one endpoint, `GET /upstate/health`. Upstate's host observer reads 
 
 ## What is sent
 
-- App version (`APP_VERSION`, else `KAMAL_VERSION`, else `unknown`), Rails and Ruby versions, whether YJIT is on, when the process booted.
+- App version (the first set of `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION`, `REVISION`, else `unknown`), Rails and Ruby versions, whether YJIT is on, when the process booted.
 - Whether the database answers, and whether migrations are pending.
 - Database health for the primary connection (PostgreSQL only): its size in bytes (`pg_database_size`, this database only, not WAL or other databases), connections in use and `max_connections`, the oldest open transaction's age and the number of sessions idle in transaction (as visible to the app's role), `age(datfrozenxid)` (wraparound headroom), replication lag where this connection can see it, and the 5 largest tables with their total size and estimated live and dead rows. Table names are sent; row data never is. One transaction with a 250ms statement timeout and a savepoint per query; anything that fails, or MySQL/SQLite, is left out.
 - Active Record pool size, busy and waiting connections.
@@ -42,7 +42,7 @@ What an error report contains, and nothing else:
 - Backtrace frames: path relative to your app root (gem frames collapsed to `gem:<name>`), line number, method name, and whether it is your code. No source lines and no local variables.
 - For a request: the route template (`/posts/:id`, never the path), the HTTP method, the status, a user-agent class (`bot`, `browser`, `mobile` or `api_client`, never the raw string), the `Controller#action`, and the request id.
 - For a job: the job class and how long it waited in the queue. Never arguments, queue names or job ids.
-- This container's hostname, your app version (`KAMAL_VERSION`, else `APP_VERSION`), the reporter's name and version, and the process role.
+- This container's hostname, your app version (the first set of `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION`, `REVISION`), the reporter's name and version, and the process role.
 - In a worker role (not `web`), the same per-minute job-run counts and run-time buckets the health endpoint reports, so separate worker containers are counted. A web container keeps reporting them through the health endpoint.
 
 Messages are scrubbed before they leave your process: values of anything matching `Rails.application.config.filter_parameters` (in `key=value`, `"key":"value"` and `key: value` forms), email addresses, bearer and basic credentials, credentials inside URLs, JWTs, API-key-shaped strings, card-like numbers and long hex or base64 runs are replaced with `[FILTERED]`. Upstate scrubs again on arrival. Scrubbing is best effort: do not put secrets in exception messages.
@@ -148,7 +148,7 @@ You should get `200` and JSON starting with `"schema": 1`. A `503` means the dat
 bin/rails upstate:verify
 ```
 
-Read-only. It sends nothing to Upstate and writes nothing (no cache probe, no job-system access, no action-rollup flush, no credential change), though it reads your database to build the response, as the endpoint does. It does not touch the cache, Sidekiq or other job systems, recurring-job tables or action rollups. It shows whether the reporter is on or disabled, the error reports switch (auto, on or off), that a token is present (its value is never printed), the reporter, Rails and Ruby versions, and that the endpoint rejects a wrong token, accepts the configured one and answers with schema 1 (the version it shows is your `APP_VERSION` or `KAMAL_VERSION`, not the gem's). It exits non-zero when something needs fixing and says what to do. It never runs on install, only when you invoke it.
+Read-only. It sends nothing to Upstate and writes nothing (no cache probe, no job-system access, no action-rollup flush, no credential change), though it reads your database to build the response, as the endpoint does. It does not touch the cache, Sidekiq or other job systems, recurring-job tables or action rollups. It shows whether the reporter is on or disabled, the error reports switch (auto, on or off), that a token is present (its value is never printed), the reporter, Rails and Ruby versions, and that the endpoint rejects a wrong token, accepts the configured one and answers with schema 1 (the version it shows is your app version from those variables, not the gem's). It exits non-zero when something needs fixing and says what to do. It never runs on install, only when you invoke it.
 
 To check production, run it inside the container:
 

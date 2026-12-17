@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.8
+
+- The app version is read from `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION` or `REVISION` (first one set), so apps on Hatchbox and other hosts report a release.
+
 ## 0.12.7
 
 - Errors from different endpoints are no longer merged.

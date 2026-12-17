@@ -369,8 +369,10 @@ module Upstate
         "unknown"
       end
 
+      VERSION_ENV = %w[UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION].freeze
+
       def app_version
-        [ENV["KAMAL_VERSION"], ENV["APP_VERSION"]].find { |v| !v.to_s.strip.empty? }&.strip.to_s.then { |v| v.empty? ? "unknown" : v[0, 128] }
+        VERSION_ENV.map { |k| ENV[k] }.find { |v| !v.to_s.strip.empty? }&.strip.to_s.then { |v| v.empty? ? "unknown" : v[0, 128] }
       end
 
       Result = Struct.new(:retry, :sent)

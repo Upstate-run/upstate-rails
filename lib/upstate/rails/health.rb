@@ -52,7 +52,7 @@ module Upstate
       private
 
       def version
-        [ENV["APP_VERSION"], ENV["KAMAL_VERSION"]].find { |v| !v.to_s.strip.empty? }&.strip || "unknown"
+        %w[UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION].map { |k| ENV[k] }.find { |v| !v.to_s.strip.empty? }&.strip || "unknown"
       end
 
       def yjit?
