@@ -241,7 +241,10 @@ module Upstate
         # Forces the current request or job to be traced. It can only add a trace, never remove
         # one. True when the request or job is (now) traced.
         def force_trace!
-          return true if Thread.current[KEY]
+          if (existing = Thread.current[KEY])
+            existing.force! # a forced trace is never dropped as a sampled 404
+            return true
+          end
 
           keys = @keys
           origin = Thread.current[ORIGIN]
@@ -266,13 +269,19 @@ module Upstate
 
         # The end of a request (`process_action.action_controller`). A traced request sends its
         # steps; an untraced one that was slow-sampled or failed sends one partial step.
-        def finish_request(name:, duration_ms:, error:, error_class:, sampled:)
+        # `status` is the final response status. A request traced only by the random rate that ends
+        # in 404 sends nothing (bot traffic); forced and inherited traces are always sent.
+        def finish_request(name:, duration_ms:, error:, error_class:, sampled:, status: nil)
           ctx = Thread.current[KEY]
           origin = Thread.current[ORIGIN]
           Thread.current[KEY] = nil
           Thread.current[ORIGIN] = nil
-          emit(ctx, :request, name, duration_ms, error, error_class) if ctx
-          partial(origin_request_id(origin), :request, name, duration_ms, error, error_class) if !ctx && origin && (error || sampled)
+          status = Integer(status, exception: false) if status
+          if ctx
+            emit(ctx, :request, name, duration_ms, error, error_class, status) unless ctx.reason == :sampled && status == 404
+          elsif origin && (error || sampled)
+            partial(origin_request_id(origin), :request, name, duration_ms, error, error_class, status)
+          end
         rescue StandardError
           nil
         end
@@ -327,7 +336,7 @@ module Upstate
 
         def iso(time) = time.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")
 
-        def emit(ctx, kind, name, duration_ms, error, error_class)
+        def emit(ctx, kind, name, duration_ms, error, error_class, status = nil)
           return unless enabled? && ctx.generation == generation
 
           now = Time.now
@@ -335,6 +344,7 @@ module Upstate
           steps = []
           root = step(ctx, ctx.span_id, ctx.parent_span_id, kind, clean_name(name), now - duration_ms / 1000.0, duration_ms, error, error_class)
           root["dropped"] = ctx.dropped
+          root["status"] = status if status
           steps << root
           ctx.steps.sort_by { |s| s[4] }.each do |prio, skind, sname, dialect, start, ms, span, eclass|
             withheld = shown_more = nil
@@ -374,7 +384,7 @@ module Upstate
         end
 
         # One slow or failed step of a request that was not traced.
-        def partial(request_id, kind, name, duration_ms, error, error_class)
+        def partial(request_id, kind, name, duration_ms, error, error_class, status = nil)
           generation = self.generation
           return unless enabled? && usable_request_id?(request_id) && partial_budget?
 
@@ -384,6 +394,7 @@ module Upstate
                "at" => iso(now - duration_ms / 1000.0), "duration_ms" => duration_ms.to_f.clamp(0.0, 3_600_000.0).round(1),
                "error" => error ? true : false, "journey" => "partial", "dropped" => 0}
           h["error_class"] = Scrubber.short(error_class.to_s, 200) if error && error_class && !error_class.to_s.empty?
+          h["status"] = status if status
           h["service"] = Upstate::Rails.config.trace_service if Upstate::Rails.config.trace_service
           push([h], generation)
         end
@@ -589,6 +600,11 @@ module Upstate
       class Context
         attr_reader :request_id, :span_id, :parent_span_id, :reason, :steps, :dropped, :trace_id, :generation
         attr_accessor :in_http
+
+        # Forcing upgrades a sampled trace; an inherited one stays inherited.
+        def force!
+          @reason = :forced if @reason == :sampled
+        end
 
         def initialize(request_id, reason, parent_span_id, keys)
           @request_id = request_id

@@ -199,9 +199,23 @@ module Upstate
             request_id: Tracing.current_origin_request_id(payload[:request] || Thread.current[Tracing::ORIGIN]))
         end
         rollup.record(name, event.duration, db, error, view_ms: view, http_ms: http)
-        Tracing.finish_request(name: name, duration_ms: event.duration, error: error, error_class: error_class_of(payload), sampled: trace&.sampled)
+        Tracing.finish_request(name: name, duration_ms: event.duration, error: error, error_class: error_class_of(payload), sampled: trace&.sampled, status: final_status(payload))
       rescue StandardError
         nil
+      end
+
+      # The status the client gets: for an exception, the one Rails maps it to (the payload's
+      # status can be missing or stale); otherwise the payload's.
+      def final_status(payload)
+        name = Array(payload[:exception]).first || payload[:exception_object]&.class&.name
+        return payload[:status] if name.nil?
+
+        # A template error wraps the real exception; Rails serves the status of the cause.
+        cause = payload[:exception_object]
+        name = cause.cause.class.name if name == "ActionView::Template::Error" && cause&.cause
+        ActionDispatch::ExceptionWrapper.status_code_for_exception(name.to_s)
+      rescue StandardError
+        payload[:status]
       end
 
       # The exception's class name only, never its message.

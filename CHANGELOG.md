@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.9
+
+- Request steps carry the response status, and a randomly sampled request that ends in a 404 is no longer traced.
+
 ## 0.12.8
 
 - The app version is read from `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION` or `REVISION` (first one set), so apps on Hatchbox and other hosts report a release.

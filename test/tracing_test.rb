@@ -271,6 +271,88 @@ class TracingTest < Minitest::Test
     assert_nil Thread.current[Tracing::ORIGIN]
   end
 
+  def test_request_step_carries_the_final_status
+    turn_on(rate: 1.0)
+    run_request(status: 200)
+    assert_equal 200, steps.first["status"]
+  end
+
+  def test_sampled_404_is_not_sent_but_sampled_200_and_500_are
+    turn_on(rate: 1.0)
+    ctx = run_request(status: 404, queries: ["SELECT 1"])
+    assert_equal :sampled, ctx.reason
+    assert_empty steps
+    run_request(status: 200)
+    assert_equal [200], steps.map { |s| s["status"] }
+    run_request(status: 500, error: true)
+    assert_equal [500], steps.map { |s| s["status"] }
+  end
+
+  def test_forced_and_inherited_404_are_sent
+    turn_on(rate: 0.0)
+    run_request(headers: {"HTTP_X_UPSTATE_TRACE" => token}, status: 404)
+    assert_equal [404], steps.map { |s| s["status"] }
+    run_request(headers: inbound("req-16"), status: 404)
+    assert_equal [404], steps.map { |s| s["status"] }
+  end
+
+  def test_notifications_forward_status_and_drop_a_sampled_404
+    turn_on(rate: 1.0)
+    Upstate::Rails.attach_tracing!
+    Upstate::Rails.subscribe!
+    request = request_for
+    ActiveSupport::Notifications.instrument("start_processing.action_controller", request: request)
+    ActiveSupport::Notifications.instrument("process_action.action_controller", controller: "PostsController", action: "show", status: 404, request: request) {}
+    assert_empty steps
+
+    request = request_for(request_id: "req-17")
+    ActiveSupport::Notifications.instrument("start_processing.action_controller", request: request)
+    ActiveSupport::Notifications.instrument("process_action.action_controller", controller: "PostsController", action: "show", status: 200, request: request) {}
+    assert_equal [200], steps.map { |s| s["status"] }
+  end
+
+  def test_a_not_found_without_a_payload_status_counts_as_404
+    turn_on(rate: 1.0)
+    Upstate::Rails.attach_tracing!
+    Upstate::Rails.subscribe!
+    raised = ["ActiveRecord::RecordNotFound", "x"]
+    request = request_for
+    ActiveSupport::Notifications.instrument("start_processing.action_controller", request: request)
+    ActiveSupport::Notifications.instrument("process_action.action_controller", controller: "PostsController", action: "show", exception: raised, request: request) {}
+    assert_empty steps
+
+    request = request_for({"HTTP_X_UPSTATE_TRACE" => token}, request_id: "req-17")
+    ActiveSupport::Notifications.instrument("start_processing.action_controller", request: request)
+    ActiveSupport::Notifications.instrument("process_action.action_controller", controller: "PostsController", action: "show", exception: raised, request: request) {}
+    assert_equal [404], steps.map { |s| s["status"] }
+  end
+
+  def test_a_template_error_wrapping_not_found_counts_as_404
+    turn_on(rate: 1.0)
+    Upstate::Rails.attach_tracing!
+    Upstate::Rails.subscribe!
+    wrapped = begin
+      begin
+        raise ActiveRecord::RecordNotFound
+      rescue
+        raise ActionView::Template::Error.new(Object.new)
+      end
+    rescue ActionView::Template::Error => e
+      e
+    end
+    request = request_for
+    ActiveSupport::Notifications.instrument("start_processing.action_controller", request: request)
+    ActiveSupport::Notifications.instrument("process_action.action_controller", controller: "PostsController", action: "show", exception: ["ActionView::Template::Error", "x"], exception_object: wrapped, request: request) {}
+    assert_empty steps
+  end
+
+  def test_forcing_a_sampled_request_keeps_its_404
+    turn_on(rate: 1.0)
+    ctx = run_request(status: 404) { Tracing.force_trace! }
+    assert_equal :forced, ctx.reason
+    assert_equal [404], steps.map { |s| s["status"] }
+  end
+
   def test_traced_request_sends_request_and_normalised_query_steps
     ctx = run_request(headers: inbound("req-16"), error: true, queries: ["SELECT * FROM posts WHERE id = 42 AND name = 'secret'", "SELECT * FROM users WHERE email = 'a@b.c' \\ x"])
     sent = steps
@@ -560,7 +642,7 @@ class TracingTest < Minitest::Test
     first = @calls.first
     assert_equal 1, first["trace"]["schema"]
     assert_equal "request", first["trace"]["steps"].first["kind"]
-    assert_equal "0.12.8", first["reporter"]["version"]
+    assert_equal "0.12.9", first["reporter"]["version"]
     assert first["batch_id"]
     reporter.instance_variable_set(:@retry_at, nil)
     reporter.flush
