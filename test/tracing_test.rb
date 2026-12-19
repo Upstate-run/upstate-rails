@@ -379,6 +379,43 @@ class TracingTest < Minitest::Test
     refute run_request(request_id: "req-7f3a9c1e", headers: {"HTTP_X_UPSTATE_TRACE" => "ft1.bad"})
   end
 
+  def test_follow_param_forces_a_trace_like_the_header
+    follow = lambda do |query, rid|
+      env = Rack::MockRequest.env_for("/posts?#{query}")
+      env["action_dispatch.request_id"] = rid
+      Tracing.start_request(ActionDispatch::Request.new(env))
+      Tracing.current
+    end
+
+    assert follow.call("a=1&upstate_follow=#{token}", "req-7f3a9c1e")
+    refute follow.call("upstate_follow=ft1.bad", "req-7f3a9c1e")
+    refute follow.call("a=1", "req-7f3a9c1e")
+  end
+
+  def test_follow_param_is_never_recorded_or_logged
+    t = token
+    run_request(request_id: "req-7f3a9c1e", headers: {"QUERY_STRING" => "upstate_follow=#{t}"})
+    recorded = steps
+    refute_empty recorded
+    refute_match(/#{Regexp.escape(t)}|upstate_follow/, JSON.generate(recorded))
+    assert_includes Upstate::Rails::Scrubber::DEFAULT_FILTERS, "upstate_follow"
+  end
+
+  def test_follow_code_is_masked_in_rails_request_logs
+    code = "ab12"
+    env = Rack::MockRequest.env_for("/posts?a=1&upstate_follow=#{code}")
+    request = ActionDispatch::Request.new(env.merge("action_dispatch.parameter_filter" => ::Rails.application.env_config["action_dispatch.parameter_filter"]))
+    refute_includes request.filtered_path, code
+    assert_includes request.filtered_path, "upstate_follow=[FILTERED]"
+    assert_includes request.filtered_path, "a=1"
+  end
+
+  def test_follow_code_is_masked_in_scrubbed_messages
+    out = Upstate::Rails::Scrubber.message("GET /posts?a=1&upstate_follow=ab12 failed")
+    refute_includes out, "ab12"
+    assert_includes out, "a=1"
+  end
+
   def test_force_trace_adds_a_trace_but_never_removes_one
     refute run_request(request_id: "req-7f3a9c1e") { |ctx| assert_nil ctx }
     request = request_for({}, request_id: "req-7f3a9c1e")
@@ -642,7 +679,7 @@ class TracingTest < Minitest::Test
     first = @calls.first
     assert_equal 1, first["trace"]["schema"]
     assert_equal "request", first["trace"]["steps"].first["kind"]
-    assert_equal "0.12.9", first["reporter"]["version"]
+    assert_equal "0.12.10", first["reporter"]["version"]
     assert first["batch_id"]
     reporter.instance_variable_set(:@retry_at, nil)
     reporter.flush

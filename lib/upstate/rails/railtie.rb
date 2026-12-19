@@ -21,6 +21,11 @@ module Upstate
         end
       end
 
+      # `?upstate_follow=<token>` is a one-time trace code; Rails' own logs must not print it.
+      initializer "upstate_rails.filter_follow_param" do |app|
+        app.config.filter_parameters << :upstate_follow
+      end
+
       # The observer calls the container IP over plain HTTP, so Host authorization and
       # force_ssl redirects must not apply to the health path.
       initializer "upstate_rails.exclusions", before: :build_middleware_stack do |app|

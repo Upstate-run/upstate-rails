@@ -112,6 +112,17 @@ module Upstate
           usable_request_id?(candidate) ? candidate : nil
         end
 
+        # `?upstate_follow=<token>`: the link form of the x-upstate-trace header. Read straight from
+        # the query string; never stored, logged or recorded.
+        def follow_param(env)
+          qs = env["QUERY_STRING"].to_s
+          return nil unless qs.include?("upstate_follow=")
+
+          Rack::Utils.parse_query(qs)["upstate_follow"].then { |v| v.is_a?(String) ? v : nil }
+        rescue StandardError
+          nil
+        end
+
         def usable_request_id?(id) = id.is_a?(String) && id.match?(REQUEST_ID)
 
         def trace_id(request_id) = Digest::SHA256.hexdigest(request_id)[0, 32]
@@ -204,7 +215,7 @@ module Upstate
 
           env = request.env
           rid = request_id_of(env)
-          decision = decide(rid, traceparent: env["HTTP_TRACEPARENT"], tracestate: env["HTTP_TRACESTATE"], token: env["HTTP_X_UPSTATE_TRACE"], keys: keys)
+          decision = decide(rid, traceparent: env["HTTP_TRACEPARENT"], tracestate: env["HTTP_TRACESTATE"], token: env["HTTP_X_UPSTATE_TRACE"] || follow_param(env), keys: keys)
           Thread.current[KEY] = Context.new(rid, decision[0], decision[1], keys) if decision
         rescue StandardError
           nil

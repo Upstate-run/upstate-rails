@@ -14,7 +14,7 @@ module Upstate
       MAX_FRAMES = 40
 
       # The parameter names Rails filters by default, used when the app configures none.
-      DEFAULT_FILTERS = %w[passw email secret token _key crypt salt certificate otp ssn cvv cvc].freeze
+      DEFAULT_FILTERS = %w[passw email secret token _key crypt salt certificate otp ssn cvv cvc upstate_follow].freeze
 
       # A quoted value runs to its closing quote, or to the end of the text when it is unterminated.
       # A value inside JSON that was itself put in a string (\"a b\") ends at the matching \" ;

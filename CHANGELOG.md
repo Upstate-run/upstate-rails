@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.10
+
+- A request with `?upstate_follow=<code>` is traced like one with the `x-upstate-trace` header, so a link can follow one request.
+
 ## 0.12.9
 
 - Request steps carry the response status, and a randomly sampled request that ends in a 404 is no longer traced.
