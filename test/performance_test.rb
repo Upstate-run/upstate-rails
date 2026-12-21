@@ -286,6 +286,53 @@ class PerformanceTest < Minitest::Test
     secrets.each { |v| refute_includes JSON.generate(section), v }
   end
 
+  # Where a repeated statement runs.
+  Location = Struct.new(:absolute_path, :path, :lineno)
+
+  def test_call_site_is_the_first_app_frame_relative_to_the_root
+    root = Rails.root.to_s
+    frames = [
+      Location.new("/gems/activerecord/lib/x.rb", "x.rb", 5),
+      Location.new("#{root}/vendor/bundle/ruby/3.3/gems/foo/lib/foo.rb", "foo.rb", 9),
+      Location.new("#{root}/app/models/post.rb", "app/models/post.rb", 12),
+      Location.new("#{root}/app/controllers/posts_controller.rb", "x", 3)
+    ]
+    assert_equal "app/models/post.rb:12", Perf.call_site(frames)
+    assert_nil Perf.call_site([frames[0], frames[1]])
+    assert_nil Perf.call_site([])
+  end
+
+  def test_n_plus_one_hint_carries_the_call_site_of_the_second_run
+    sampling(:above_p95)
+    path = File.join(Rails.root.to_s, "app/models/post.rb")
+    queries = Array.new(6) { |i| ["SELECT * FROM comments WHERE post_id = $1", bind(i)] }
+    run_request do |trace|
+      queries.each_with_index do |(sql, binds), i|
+        eval("trace.sql(sql, binds, mono(trace, i * 0.001), 0.5)", binding, path, 12 + i) # standard:disable Security/Eval
+      end
+    end
+    close_minute
+    hint = perf.payload(nil)[:section]["n_plus_one"].first
+    assert_equal "app/models/post.rb:13", hint["call_site"]
+    refute_includes hint["call_site"], Rails.root.to_s
+  end
+
+  def test_call_site_is_found_for_statements_that_repeat_only_after_normalisation
+    sampling(:above_p95)
+    path = File.join(Rails.root.to_s, "app/models/post.rb")
+    run_request do |trace|
+      (1..6).each do |n|
+        marks = (1..n).map { |i| "$#{i}" }.join(", ")
+        sql = "SELECT * FROM comments WHERE post_id IN (#{marks})"
+        binds = bind(n)
+        eval("trace.sql(sql, binds, mono(trace, n * 0.001), 0.5)", binding, path, 20 + n) # standard:disable Security/Eval
+      end
+    end
+    close_minute
+    hint = perf.payload(nil)[:section]["n_plus_one"].first
+    assert_equal "app/models/post.rb:22", hint["call_site"]
+  end
+
   def test_inline_literals_are_grouped_by_normalised_text
     queries = (1..6).map { |i| ["SELECT * FROM comments WHERE post_id = #{i}", []] }
     run_request(queries: queries)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.11
+
+- Repeated queries (N+1) now say where they run: the first line of your own code, as a path relative to your app and a line number.
+
 ## 0.12.10
 
 - A request with `?upstate_follow=<code>` is traced like one with the `x-upstate-trace` header, so a link can follow one request.

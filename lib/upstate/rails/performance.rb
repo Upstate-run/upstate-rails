@@ -44,6 +44,9 @@ module Upstate
       MAX_HINT_QUERY_BYTES = 512
       MAX_DEPTH = 7
       MAX_N1_PER_REQUEST = 3
+      MAX_CALL_SITE_FRAMES = 80 # stack frames read to find the app's own line
+      MAX_CALL_SITE_PATH_BYTES = 170
+      NOT_APP_FRAME = %r{(\A|/)(vendor|node_modules|\.bundle|gems)/}
       N1_MIN_REPEATS = 5
       N1_MIN_DISTINCT = 2
       SLOWEST_PER_HOUR = 3
@@ -186,10 +189,12 @@ module Upstate
           if entry.nil?
             return if @queries.size >= MAX_QUERY_KEYS
 
-            entry = @queries[key] = [0, 0.0, {}, sql, dialect]
+            entry = @queries[key] = [0, 0.0, {}, sql, dialect, nil]
           end
           entry[0] += 1
           entry[1] += ms
+          # Where the repeat runs, found once per statement shape in a request, on its second run.
+          entry[5] ||= Performance.call_site if entry[0] == 2
           signature = prepared ? (bind_signature(binds) ^ sql.hash) : sql.hash
           entry[2][signature] = true if entry[2].size < MAX_BIND_SIGNATURES
         end
@@ -544,6 +549,33 @@ module Upstate
           end
         end
 
+        # The first line of the app's own code on the stack, `app/models/post.rb:12`: relative to
+        # the app root, never an absolute path, and never a gem's or a vendored frame. Nil when
+        # there is none. Called on the second run of a repeated statement only.
+        def call_site(locations = caller_locations(1, MAX_CALL_SITE_FRAMES))
+          root = app_root_prefix
+          return nil unless root
+
+          Array(locations).each do |location|
+            path = location.absolute_path || location.path
+            next unless path.is_a?(String) && path.start_with?(root)
+
+            relative = path.delete_prefix(root)
+            next if relative.match?(NOT_APP_FRAME)
+            return nil if relative.bytesize > MAX_CALL_SITE_PATH_BYTES
+
+            return "#{relative}:#{location.lineno}"
+          end
+          nil
+        rescue StandardError
+          nil
+        end
+
+        def app_root_prefix
+          root = defined?(::Rails) && ::Rails.respond_to?(:root) && ::Rails.root
+          root ? "#{root.to_s.chomp("/")}/" : nil
+        end
+
         def hint_query(sql, dialect = nil)
           Scrubber.truncate_bytes(sql_text(sql, dialect), MAX_HINT_QUERY_BYTES)
         end
@@ -878,11 +910,13 @@ module Upstate
       # N+1 hints from one trace: a statement run N1_MIN_REPEATS or more times with at
       # least two distinct binds. The fingerprint, the statement's shape (no values) and counts.
       def trace_hints(trace)
-        found = trace.queries.each_value.filter_map do |count, total_ms, binds, sql, dialect|
+        found = trace.queries.each_value.filter_map do |count, total_ms, binds, sql, dialect, call_site|
           next if count < N1_MIN_REPEATS || binds.size < N1_MIN_DISTINCT
 
-          {"fingerprint" => Performance.fingerprint(sql, dialect), "query" => Performance.hint_query(sql, dialect), "repeats" => [count, 100_000].min,
-           "distinct_binds" => binds.size, "total_ms" => total_ms.round}
+          hint = {"fingerprint" => Performance.fingerprint(sql, dialect), "query" => Performance.hint_query(sql, dialect), "repeats" => [count, 100_000].min,
+                  "distinct_binds" => binds.size, "total_ms" => total_ms.round}
+          hint["call_site"] = call_site if call_site
+          hint
         end
         found.sort_by { |h| -h["total_ms"] }.first(MAX_N1_PER_REQUEST)
       end
