@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.12
+
+- Errors from the first seconds after boot are no longer lost. A small number are held in memory until Upstate answers whether error reporting is on, then sent, or thrown away if it is off or unknown after 30 seconds. A process that exits during that time asks once before it goes, within the two seconds it already spends sending.
+
 ## 0.12.11
 
 - Repeated queries (N+1) now say where they run: the first line of your own code, as a path relative to your app and a line number.

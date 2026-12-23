@@ -3,7 +3,8 @@
 module Upstate
   module Rails
     # Captures unhandled errors (requests and jobs) and hands scrubbed items to the Reporter.
-    # Nothing here raises into the app, and nothing is captured unless error reporting is on (`enabled?`).
+    # Nothing here raises into the app, and nothing is captured unless error reporting is on
+    # (`enabled?`) or, just after boot, not yet known (`holding?`).
     module Errors
       MAX_CONTEXT_BYTES = 2048
 
@@ -32,7 +33,7 @@ module Upstate
           Settings.instance.ensure_polling if Errors.possible?
           @app.call(env)
         rescue Exception => e # rubocop:disable Lint/RescueException
-          Errors.capture(e, kind: "request", env: env) if Errors.enabled?
+          Errors.capture(e, kind: "request", env: env) if Errors.capturable?
           raise
         end
       end
@@ -52,6 +53,16 @@ module Upstate
           when :auto then Settings.instance.active?
           else false
           end
+        end
+
+        # Auto, and Upstate has not answered yet: an error is built and held, and nothing is sent.
+        def holding?
+          auto? && Settings.instance.hold_remaining > 0
+        end
+
+        # Whether an error is worth building.
+        def capturable?
+          enabled? || holding?
         end
 
         # Unset switch with a token: the app follows Upstate's setting.
@@ -100,12 +111,20 @@ module Upstate
         # Returns true when an item was queued. Never raises.
         def capture(error, kind:, env: nil, job: nil)
           generation = Reporter.instance.generation
-          return false unless enabled? && error.is_a?(Exception)
+          on = enabled?
+          return false unless (on || holding?) && error.is_a?(Exception)
           return false if ignored?(error)
           return false if Reporter.instance.paused?
           return false unless first_sighting?(error)
 
-          Reporter.instance.enqueue(build(error, kind, env, job), generation: generation)
+          item = build(error, kind, env, job)
+          return Reporter.instance.enqueue(item, generation: generation) if on
+          return false unless Reporter.instance.hold(item) == :answered
+
+          # The answer arrived while the item was being built. The generation is read before
+          # the recheck, so an `off` that follows the recheck refuses the item.
+          generation = Reporter.instance.generation
+          enabled? && Reporter.instance.enqueue(item, generation: generation)
         rescue StandardError
           false
         end

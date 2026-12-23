@@ -26,6 +26,9 @@ module Upstate
       MAX_BACKOFF = 600
       DISABLED_RETRY = 600
       JOB_RUN_MINUTES = 15
+      MAX_HELD = 20 # errors held before Upstate's first answer
+      MAX_HELD_BYTES = 64 * 1024
+      EXIT_WAIT = 2 # seconds the exit-time flush may take
 
       def self.instance
         @instance ||= new
@@ -70,33 +73,72 @@ module Upstate
         @mutex.synchronize do
           reset_state if @pid != Process.pid
           return false if generation && generation != @generation
-          key = coalesce_key(item)
-          if (queued = @index[key])
-            queued["count"] = [item_count(queued) + item_count(item), MAX_COUNT].min
-            return true
-          end
-          now = @clock.call.to_i / 60
-          if @minute != now
-            @minute = now
-            @minute_count = 0
-          end
-          if (@minute_count += 1) > MAX_PER_MINUTE
-            @dropped += 1
-            return false
-          end
-          if @queue.size >= MAX_QUEUE
-            evicted = @queue.shift
-            forget(evicted)
-            @dropped += item_count(evicted)
-          end
-          @queue << item
-          @index[key] = item
+          return false unless insert(item)
+
           ensure_thread
           @wake.signal if @queue.size >= BATCH_ITEMS
         end
         true
       rescue StandardError
         false
+      end
+
+      # Keeps one error from before Upstate's first answer, apart from the queue: nothing held is
+      # ever sent from here. A repeat adds to the count; past either limit a new error is dropped
+      # and counted, so the first ones after boot are kept. Returns :answered, holding nothing,
+      # when the answer has arrived meanwhile.
+      def hold(item)
+        @mutex.synchronize do
+          reset_state if @pid != Process.pid
+          return :answered if Settings.instance.answered?
+          return false unless Settings.instance.hold_remaining > 0
+
+          key = coalesce_key(item)
+          if (held = @held[key])
+            held["count"] = [item_count(held) + item_count(item), MAX_COUNT].min
+            return true
+          end
+          bytes = @held_bytes + JSON.generate(item).bytesize
+          if @held.size >= MAX_HELD || bytes > MAX_HELD_BYTES
+            @held_dropped += 1
+            return false
+          end
+          @held[key] = item
+          @held_bytes = bytes
+        end
+        true
+      rescue StandardError
+        false
+      end
+
+      def held_size = @mutex.synchronize { @pid == Process.pid ? @held.size : 0 }
+
+      # Upstate answered for the first time: what was held joins the queue when `on`, else it
+      # is thrown away. The block publishes the answer, under the same lock.
+      def release_held(on)
+        @mutex.synchronize do
+          reset_state if @pid != Process.pid
+          yield if block_given?
+          held = @held.values
+          dropped = @held_dropped
+          clear_held
+          # An `off` since the answer has discarded, or will once this lock is free.
+          next unless on && Settings.instance.mode != :off && !@halted && !held.empty?
+
+          held.each { |item| insert(item) }
+          @dropped += dropped
+          @released = true
+          @send_now = true
+          ensure_thread
+          @wake.signal
+        end
+      rescue StandardError
+        nil
+      end
+
+      # The wait for an answer is over: frees what was held.
+      def expire_held
+        @mutex.synchronize { clear_held }
       end
 
       # Bumped by every discard (reporting went off), so work begun before it can be refused.
@@ -203,15 +245,72 @@ module Upstate
 
       # Best-effort final flush when the process exits; bounded to two seconds.
       def flush_at_exit
-        return if paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && !Tracing.pending?)
+        held, released = @mutex.synchronize do
+          # A forked child must not send what it inherited: the parent sends that.
+          reset_state if @pid != Process.pid
+          clear_held unless @held.empty? || Errors.holding?
+          [!@held.empty?, @released]
+        end
+        return flush_aside_at_exit(ask: held) if held || released
+        return if nothing_to_flush?
 
         # A flush already in flight is left to finish or die with the process.
-        flush(deadline: @clock.call.to_f + 2, wait: false)
+        flush(deadline: @clock.call.to_f + EXIT_WAIT, wait: false)
       rescue StandardError
         nil
       end
 
       private
+
+      def nothing_to_flush?
+        paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && !Tracing.pending?)
+      end
+
+      # For a process that held errors. Still held: ask once. Released: the reporter thread may
+      # be sending them, and `flush` waits for that. Both run aside so that the exit never takes
+      # longer than the usual deadline.
+      def flush_aside_at_exit(ask:)
+        deadline = @clock.call.to_f + EXIT_WAIT
+        worker = Thread.new do
+          Settings.instance.check_for_exit! if ask
+          flush(deadline: deadline)
+        end
+        worker.report_on_exception = false
+        worker.kill unless worker.join(EXIT_WAIT)
+      end
+
+      # The queue's one way in, for a lock holder: a repeat is counted, a new error is held to the
+      # minute limit, and a full queue loses its oldest. False when the error was dropped.
+      def insert(item)
+        key = coalesce_key(item)
+        if (queued = @index[key])
+          queued["count"] = [item_count(queued) + item_count(item), MAX_COUNT].min
+          return true
+        end
+        now = @clock.call.to_i / 60
+        if @minute != now
+          @minute = now
+          @minute_count = 0
+        end
+        if (@minute_count += 1) > MAX_PER_MINUTE
+          @dropped += item_count(item)
+          return false
+        end
+        if @queue.size >= MAX_QUEUE
+          evicted = @queue.shift
+          forget(evicted)
+          @dropped += item_count(evicted)
+        end
+        @queue << item
+        @index[key] = item
+        true
+      end
+
+      def clear_held
+        @held = {}
+        @held_bytes = 0
+        @held_dropped = 0
+      end
 
       def reset_state
         @pid = Process.pid
@@ -232,6 +331,9 @@ module Upstate
         @performance_sent_through = nil
         @logged = {}
         @generation = 0
+        @send_now = false
+        @released = false
+        clear_held
       end
 
       def ensure_thread
@@ -244,7 +346,10 @@ module Upstate
 
       def run
         until @stopped || @halted
-          @mutex.synchronize { @wake.wait(@mutex, INTERVAL) unless @stopped || (@queue.size >= BATCH_ITEMS && !backing_off?) }
+          @mutex.synchronize do
+            @wake.wait(@mutex, INTERVAL) unless @stopped || @send_now || (@queue.size >= BATCH_ITEMS && !backing_off?)
+            @send_now = false
+          end
           break if @stopped
 
           # Off in Upstate (or switched off): nothing is sent and nothing stays queued.

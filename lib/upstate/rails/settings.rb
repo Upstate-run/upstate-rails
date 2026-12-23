@@ -19,7 +19,10 @@ module Upstate
     #
     # * The answer starts as `:off`. A background thread asks shortly after boot and then every
     #   `check_after` seconds (plus or minus 10%); a request or job never waits for it.
-    # * Nothing is captured, queued or sent while the last answer is `:off`.
+    # * Nothing is sent while the last answer is `:off`, and once Upstate has answered `off`
+    #   nothing is captured or queued either.
+    # * Until the first answer, and for 30 seconds after boot (or a fork) at most, a few errors
+    #   are held in memory (`Reporter#hold`): sent if the answer is on, dropped otherwise.
     # * A failed check (network error, 5xx, 429, an unreadable answer) keeps the last answer and
     #   retries after 60 seconds, doubling up to `check_after`.
     # * 401, 403 and 404 (an older Upstate without this endpoint, or a token it does not know yet)
@@ -37,6 +40,7 @@ module Upstate
       RETRY_BASE = 60
       REJECTED_WAIT = 900
       FIRST_CHECK = 2 # seconds after the thread starts
+      HOLD_SECONDS = 30 # the first check and its timeouts fit inside
 
       def self.instance
         @instance ||= new
@@ -64,7 +68,8 @@ module Upstate
 
       attr_reader :mode, :sampling, :failures, :check_after
 
-      def initialize(fetcher: nil, thread: true, first_check: FIRST_CHECK)
+      def initialize(fetcher: nil, thread: true, first_check: FIRST_CHECK, hold_for: HOLD_SECONDS)
+        @hold_for = hold_for
         @fetcher = fetcher || method(:fetch)
         @threaded = thread
         @first_check = first_check
@@ -91,6 +96,38 @@ module Upstate
         nil
       end
 
+      # Whether Upstate has said on, off or no since this setting object was made.
+      def answered? = @answered
+
+      # Seconds left in which errors are held for the first answer; 0 once answered. A forked
+      # child that inherits no answer gets its own wait.
+      def hold_remaining
+        return 0 if @answered
+
+        if @hold_pid != Process.pid
+          # The deadline first: another thread that sees the new pid must not read the old one.
+          @hold_until = monotonic + @hold_for
+          @hold_pid = Process.pid
+        end
+        [@hold_until - monotonic, 0].max
+      end
+
+      # At process exit, with errors held: asks once and applies only the error answer. The
+      # caller bounds the time.
+      def check_for_exit!
+        status, body = @fetcher.call
+        if status == 200 && body.is_a?(Hash) && MODES.include?(body["errors"])
+          set_mode(body["errors"].to_sym)
+          answered!(body["errors"] != "off")
+        elsif [401, 403, 404].include?(status)
+          # The regular check may have said on meanwhile: a refusal discards what that released.
+          set_mode(:off)
+          answered!(false)
+        end
+      rescue StandardError
+        nil
+      end
+
       # Turns the answer off until the next check (a push answered `reporting_disabled`).
       def turn_off!
         @mode = :off
@@ -99,6 +136,7 @@ module Upstate
         Performance.instance.discard!
         Tracing.apply(nil)
         Reporter.instance.discard!
+        answered!(false)
       rescue StandardError
         nil
       end
@@ -134,6 +172,20 @@ module Upstate
         @check_after = DEFAULT_CHECK_AFTER
         @thread = nil
         @stopped = false
+        @answered = false
+        @hold_pid = @pid
+        @hold_until = monotonic + @hold_for
+      end
+
+      def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      # The first answer (the mode is set before this): what was held is sent or dropped.
+      # "Answered" is published inside the reporter's lock, in the step that moves the held
+      # errors, so nothing (the exit flush above all) sees one without the other.
+      def answered!(on)
+        return if @answered
+
+        Reporter.instance.release_held(on && @hold_until > monotonic) { @answered = true }
       end
 
       def ensure_thread
@@ -156,16 +208,28 @@ module Upstate
       end
 
       def run
-        wait(@first_check)
+        pause(@first_check)
         until @stopped
           # `upstate:verify` asks nothing, even if the app booted this thread first. An app that
           # forces errors on still asks, for the sampling level only; one that turns it off never does.
           asking = Upstate::Rails.config.errors_mode != :off && !Upstate::Rails.verifying? && !Settings.verify_task?
           delay = asking ? check! : nil
-          wait(delay || Settings.jitter(@check_after))
+          pause(delay || Settings.jitter(@check_after))
         end
       rescue StandardError
         nil
+      end
+
+      # Waits for the next check. What was held too long is freed before sleeping: on the way,
+      # if the wait ends during this pause, and at once if it is already over (a slow check).
+      def pause(seconds)
+        left = hold_remaining
+        if left > 0 && left < seconds
+          wait(left)
+          seconds -= left
+        end
+        Reporter.instance.expire_held if !@answered && hold_remaining.zero?
+        wait(seconds)
       end
 
       def wait(seconds)
@@ -179,6 +243,7 @@ module Upstate
           set_mode(body["errors"].to_sym) if Upstate::Rails.config.errors_mode == :auto
           set_sampling(body)
           Tracing.apply(body["errors"] == "off" ? nil : body["trace"])
+          answered!(body["errors"] != "off") if Upstate::Rails.config.errors_mode == :auto
           @failures = 0
           @check_after = clamp_check_after(body["check_after"])
           Settings.jitter(@check_after)
@@ -186,6 +251,7 @@ module Upstate
           set_mode(:off) if Upstate::Rails.config.errors_mode == :auto
           set_sampling({})
           Tracing.apply(nil)
+          answered!(false) if Upstate::Rails.config.errors_mode == :auto
           @failures = 0
           Settings.jitter(REJECTED_WAIT)
         else
