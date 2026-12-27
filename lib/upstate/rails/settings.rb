@@ -295,6 +295,8 @@ module Upstate
         return nil if token.empty?
 
         uri = URI.join(Upstate::Rails.config.url, PATH)
+        name = Upstate::Rails.config.process_name
+        uri.query = URI.encode_www_form(process: name) if name
         http = Net::HTTP.new(uri.host, uri.port)
         http.use_ssl = uri.scheme == "https"
         http.open_timeout = 3

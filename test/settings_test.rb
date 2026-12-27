@@ -285,16 +285,37 @@ class SettingsTest < Minitest::Test
       client.close
     end
     s = Settings.new(thread: false)
-    with_env("UPSTATE_HEALTH_TOKEN" => "tok_test_value", "UPSTATE_URL" => "http://127.0.0.1:#{port}") do
+    @config.role = nil
+    with_env("UPSTATE_HEALTH_TOKEN" => "tok_test_value", "UPSTATE_URL" => "http://127.0.0.1:#{port}", "UPSTATE_ROLE" => "clock") do
       s.check!
     end
     thread.join(3)
-    assert_match %r{\AGET /ingest/v1/app-reports/settings HTTP/1.1}, requests.first
+    assert_match %r{\AGET /ingest/v1/app-reports/settings\?process=clock HTTP/1.1}, requests.first
     assert_match "authorization: Bearer tok_test_value", requests.first.downcase.sub("bearer tok_test_value", "Bearer tok_test_value")
     assert_equal :counts, s.mode
     assert_equal 120, s.check_after
   ensure
     server&.close
+  end
+
+  def test_a_server_or_a_configured_role_names_the_process_and_a_console_or_task_does_not
+    config = Upstate::Rails::Configuration.new
+    program = $PROGRAM_NAME
+    with_env("UPSTATE_ROLE" => nil) do
+      {"puma" => "web", "bin/jobs" => "job", "bin/rails" => nil, "/usr/bin/rake" => nil}.each do |name, expected|
+        $PROGRAM_NAME = name
+        actual = Upstate::Rails::Configuration.new.process_name
+        expected ? assert_equal(expected, actual, name) : assert_nil(actual, name)
+      end
+      $PROGRAM_NAME = "/app/script/maintenance.rb"
+      with_constants("Rails::Command::RunnerCommand" => Class.new) do
+        assert_nil config.process_name
+        config.role = "clock"
+        assert_equal "clock", config.process_name
+      end
+    end
+  ensure
+    $PROGRAM_NAME = program
   end
 
   def test_reporting_going_off_mid_flush_sends_no_further_part_and_restores_nothing

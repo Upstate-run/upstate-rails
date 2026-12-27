@@ -101,6 +101,17 @@ module Upstate
         configured.empty? ? (@detected_role ||= detect_role) : configured.gsub(/[^A-Za-z0-9_.\-]/, "")[0, 40]
       end
 
+      # The role to name this process by when asking Upstate for settings, or nil for a console,
+      # a Rake task or a runner: those are not a running part of the app.
+      def process_name
+        return role unless (@role || ENV["UPSTATE_ROLE"]).to_s.strip.empty?
+        return role if role != "web" || defined?(::Rails::Server)
+        # A runner script takes over $PROGRAM_NAME, so ask Rails which command is running.
+        return nil if defined?(::Rails::Command::RunnerCommand)
+
+        %w[rails rake irb].include?(File.basename($PROGRAM_NAME.to_s)) ? nil : role
+      end
+
       private
 
       def detect_role
