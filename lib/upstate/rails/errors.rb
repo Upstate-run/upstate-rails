@@ -22,7 +22,8 @@ module Upstate
       end
 
       # Rack middleware: sees exceptions the app raises before ShowExceptions turns them into a
-      # response, records them and re-raises untouched.
+      # response, records them and re-raises untouched. Also counts the request while Upstate asks
+      # for request numbers; the response and its body are passed on as they are.
       class Middleware
         def initialize(app)
           @app = app
@@ -31,8 +32,14 @@ module Upstate
         def call(env)
           # A forked web worker inherits no settings thread: restart it from the request path.
           Settings.instance.ensure_polling if Errors.possible?
-          @app.call(env)
+          script_name = env["SCRIPT_NAME"] # routing to a mount changes it
+          started = Requests.start(env["PATH_INFO"])
+          generation = Requests.instance.generation if started
+          response = @app.call(env)
+          Requests.finish(env, started, generation, script_name, response) if started
+          response
         rescue Exception => e # rubocop:disable Lint/RescueException
+          Requests.failed(env, started, generation, script_name, e) if started
           Errors.capture(e, kind: "request", env: env) if Errors.capturable?
           raise
         end
@@ -158,8 +165,8 @@ module Upstate
 
           request = ActionDispatch::Request.new(env)
           ctx = {}
-          route = env["action_dispatch.route_uri_pattern"]
-          ctx["route"] = Scrubber.short(route.sub("(.:format)", "")) if route.is_a?(String)
+          route = Upstate::Rails.route_pattern(env)
+          ctx["route"] = Scrubber.short(route) if route
           ctx["method"] = request.request_method.to_s[0, 10]
           ctx["status"] = ActionDispatch::ExceptionWrapper.status_code_for_exception(error.class.name)
           ua = Scrubber.user_agent_class(env["HTTP_USER_AGENT"])

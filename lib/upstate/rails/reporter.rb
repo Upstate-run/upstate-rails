@@ -156,6 +156,7 @@ module Upstate
           @index.clear
           @pending = nil
           Tracing.discard!
+          Requests.instance.clear
           @dropped = 0
           @failures = 0
           @retry_at = nil
@@ -199,6 +200,8 @@ module Upstate
       def flush(deadline: nil, wait: true)
         return 0 unless wait ? (@flush_lock.lock && true) : @flush_lock.try_lock
 
+        # A forked child must not send what it inherited.
+        @mutex.synchronize { reset_state if @pid != Process.pid }
         @deadline = deadline
         sent = 0
         # One generation for the whole flush: if reporting goes off meanwhile, it ends here.
@@ -212,16 +215,17 @@ module Upstate
 
           # A failed batch is resent exactly as it was, with the same batch_id, before anything
           # newer goes out, so a request whose 202 was lost is never counted twice.
-          parts = @pending
+          parts = @pending || interrupted_parts
           unless parts
             batch, dropped = take_batch
             job_runs = job_runs_payload
             performance = performance_payload
+            requests = requests_payload
             trace_gen = Tracing.generation
             trace = Tracing.take_section
-            return sent if batch.empty? && job_runs.empty? && dropped.zero? && performance.nil? && trace.nil?
+            return sent if batch.empty? && job_runs.empty? && dropped.zero? && performance.nil? && trace.nil? && requests.nil?
 
-            parts = build_parts(batch, job_runs, dropped, performance, trace, trace_gen)
+            parts = build_parts(batch, job_runs, dropped, performance, trace, trace_gen, requests)
           end
           @pending = nil
           result = deliver(parts, generation)
@@ -263,7 +267,7 @@ module Upstate
       private
 
       def nothing_to_flush?
-        paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && !Tracing.pending?)
+        paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && requests_payload.nil? && !Requests.instance.claimed && !Tracing.pending?)
       end
 
       # For a process that held errors. Still held: ask once. Released: the reporter thread may
@@ -447,6 +451,26 @@ module Upstate
         nil
       end
 
+      # Request numbers that were on their way when the thread sending them died: they go again,
+      # alone and under the same batch_id, so the server counts them once.
+      def interrupted_parts
+        claim = Requests.instance.claimed
+        return nil unless claim
+
+        unless Requests.enabled?
+          Requests.instance.settle(claim[:requests][:through])
+          return nil
+        end
+        [{batch: [], job_runs: [], dropped: 0, performance: nil, trace: nil, requests: claim[:requests], id: claim[:id]}]
+      end
+
+      # Closed minutes of request numbers not yet accepted: {section:, through:} or nil.
+      def requests_payload
+        return nil unless Requests.enabled?
+
+        Requests.instance.section
+      end
+
       def body(part)
         batch, job_runs, dropped = part.values_at(:batch, :job_runs, :dropped)
         payload = {
@@ -464,6 +488,7 @@ module Upstate
         payload["dropped"] = {"errors" => dropped} if dropped > 0
         payload["performance"] = part[:performance][:section] if part[:performance] && part[:performance][:section]
         payload["trace"] = part[:trace] if part[:trace]
+        payload["requests"] = part[:requests][:section] if part[:requests]
         payload
       end
 
@@ -486,13 +511,13 @@ module Upstate
 
       # Splits a batch that is too big for one request (once, in half; the job runs and the drop
       # count ride on the first half). Every part gets its own batch_id.
-      def build_parts(batch, job_runs, dropped, performance = nil, trace = nil, trace_gen = nil)
-        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, id: new_batch_id}
+      def build_parts(batch, job_runs, dropped, performance = nil, trace = nil, trace_gen = nil, requests = nil)
+        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, requests: requests, id: new_batch_id}
         raw = JSON.generate(body(part))
         if (raw.bytesize > MAX_RAW_BYTES || gzip(raw).bytesize > MAX_WIRE_BYTES) && batch.size > 1
           half = batch.size / 2
           [
-            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, id: new_batch_id},
+            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, requests: requests, id: new_batch_id},
             {batch: batch.drop(half), job_runs: [], dropped: 0, performance: nil, trace: nil, id: new_batch_id}
           ]
         else
@@ -514,6 +539,14 @@ module Upstate
           part = parts[index] = without_performance(part) if part[:performance] && (!Performance.enabled? || part[:performance][:epoch] != Performance.instance.epoch)
           next if part.nil?
 
+          if part[:requests] && (!Requests.enabled? || part[:requests][:generation] != Requests.instance.generation)
+            Requests.instance.settle(part[:requests][:through])
+            part = parts[index] = without_requests(part)
+          end
+          next if part.nil?
+
+          Requests.instance.claim(part[:id], part[:requests]) if part[:requests]
+
           if deliver_once(part) == :retry
             @mutex.synchronize { @pending = parts.drop(index) if @generation == generation }
             return Result.new(true, sent)
@@ -523,6 +556,7 @@ module Upstate
           if part[:performance]
             advance_performance(part[:performance])
           end
+          Requests.instance.settle(part[:requests][:through]) if part[:requests]
           return Result.new(false, sent) if paused? # told to stop: the rest is dropped
         end
         Result.new(false, sent)
@@ -534,7 +568,7 @@ module Upstate
       # performance cursor is kept so those minutes are not collected again. A part that carried
       # nothing else is not sent, but its cursor still advances.
       def without_performance(part)
-        if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero? && part[:trace].nil?
+        if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero? && part[:trace].nil? && part[:requests].nil?
           advance_performance(part[:performance].merge(section: nil)) # nothing delivered: no quota is used
           return nil
         end
@@ -545,7 +579,16 @@ module Upstate
       # Tracing went off while a batch waited for a retry: its steps are not sent. What else it
       # carries goes out under the same batch_id; a part that carried nothing else is dropped.
       def without_trace(part)
-        return part.merge(trace: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !part[:dropped].zero? || part[:performance]
+        return part.merge(trace: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !part[:dropped].zero? || part[:performance] || part[:requests]
+
+        nil
+      end
+
+      # Upstate stopped asking while a batch waited for a retry (even if it asks again by now): its
+      # request numbers were dropped and are not sent.
+      # What else it carries goes out under the same batch_id; a part with nothing else is dropped.
+      def without_requests(part)
+        return part.merge(requests: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !part[:dropped].zero? || part[:performance] || part[:trace]
 
         nil
       end

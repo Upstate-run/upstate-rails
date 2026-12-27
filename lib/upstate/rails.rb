@@ -23,6 +23,12 @@ module Upstate
       attr_writer :rollup
       attr_accessor :queue_progress
 
+      # The route pattern Rails matched (`/posts/:id`), without the optional format; nil if none.
+      def route_pattern(env)
+        route = env["action_dispatch.route_uri_pattern"]
+        route.sub("(.:format)", "") if route.is_a?(String)
+      end
+
       def rollup
         @rollup ||= ActionRollup.new
       end
@@ -245,6 +251,7 @@ require_relative "rails/errors"
 require_relative "rails/action_store"
 require_relative "rails/action_rollup"
 require_relative "rails/performance"
+require_relative "rails/requests"
 require_relative "rails/tracing"
 require_relative "rails/jobs/solid_queue"
 require_relative "rails/jobs/sidekiq"

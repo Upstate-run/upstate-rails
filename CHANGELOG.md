@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.0
+
+- Apps that do not run behind kamal-proxy now send request counts, server errors and response times per route pattern, shown in Upstate as reported by the app. Needs Error reporting on. Switch it off with `config.upstate.requests = false` or `UPSTATE_REQUESTS=0`.
+
 ## 0.12.13
 
 - Upstate is told which process is reporting (web, job), so an app without containers counts one component for each. Set `UPSTATE_ROLE` to use your own names.

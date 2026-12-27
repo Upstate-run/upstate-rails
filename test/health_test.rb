@@ -49,7 +49,8 @@ class HealthTest < Minitest::Test
   def test_pending_migrations_true_then_false
     with_migrations do
       assert_equal true, Upstate::Rails::Health.call[1][:database][:pending_migrations]
-      ActiveRecord::Base.connection_pool.migration_context.migrate
+      pool = ActiveRecord::Base.connection_pool
+      (pool.respond_to?(:migration_context) ? pool : ActiveRecord::Base.connection).migration_context.migrate # Rails 7.1
       assert_equal false, Upstate::Rails::Health.call[1][:database][:pending_migrations]
     end
   end

@@ -18,6 +18,7 @@ The gem adds one endpoint, `GET /upstate/health`. Upstate's host observer reads 
 - Whether your cache (Solid Cache or Redis) answers.
 - For the last 15 minutes, the 25 slowest `Controller#action` names per minute, with request count, error count, a 12-bucket timing histogram, and total database time. A `dropped` count says how many further names that minute had.
 - For the last 15 minutes, the job classes of the ActiveJob jobs this container ran, per minute: class name, runs, runs that raised and a 12-bucket run-time histogram. Never arguments, queue names, job ids or exception details.
+- Request numbers (only when Upstate asks for them, see [Request numbers](#request-numbers)).
 
 ## What is never sent
 
@@ -62,6 +63,10 @@ Rails.application.config.upstate.ignore_exceptions = ["Stripe::CardError"]
 ```
 
 `bin/rails upstate:verify` shows the app switch (auto, on or off). In auto it says the app asks Upstate. It sends and asks nothing.
+
+## Request numbers
+
+Without kamal-proxy (not a Kamal deploy), and with Error reporting on, the app sends per-minute request counts, server errors and response-time buckets, in total and by route pattern (`GET /posts/:id`). No paths, parameters or query strings. Switch it off with `config.upstate.requests = false` or `UPSTATE_REQUESTS=0`.
 
 ## Performance detail (set per environment in Upstate)
 

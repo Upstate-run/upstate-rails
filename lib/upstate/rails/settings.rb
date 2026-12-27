@@ -17,6 +17,7 @@ module Upstate
     # unknown means off, as it does for a server that predates it, and so does `errors: "off"`,
     # because a push is refused while Error reporting is off.
     #
+    # * `"requests": true` asks for request numbers (`Requests`). Absent means no.
     # * The answer starts as `:off`. A background thread asks shortly after boot and then every
     #   `check_after` seconds (plus or minus 10%); a request or job never waits for it.
     # * Nothing is sent while the last answer is `:off`, and once Upstate has answered `off`
@@ -87,6 +88,9 @@ module Upstate
         false
       end
 
+      # Whether the last answer asks for request numbers.
+      def requests? = @requests
+
       # Makes sure the background check is running in this process (a forked Puma or job worker
       # inherits no thread; the last answer is kept meanwhile). Cheap when it is.
       def ensure_polling
@@ -132,6 +136,7 @@ module Upstate
       def turn_off!
         @mode = :off
         @sampling = :off
+        set_requests({})
         Upstate::Rails.detach_performance!
         Performance.instance.discard!
         Tracing.apply(nil)
@@ -168,6 +173,7 @@ module Upstate
         @pid = Process.pid
         @mode = :off
         @sampling = :off
+        @requests = false
         @failures = 0
         @check_after = DEFAULT_CHECK_AFTER
         @thread = nil
@@ -242,6 +248,7 @@ module Upstate
         if status == 200 && body.is_a?(Hash) && MODES.include?(body["errors"])
           set_mode(body["errors"].to_sym) if Upstate::Rails.config.errors_mode == :auto
           set_sampling(body)
+          set_requests(body)
           Tracing.apply(body["errors"] == "off" ? nil : body["trace"])
           answered!(body["errors"] != "off") if Upstate::Rails.config.errors_mode == :auto
           @failures = 0
@@ -250,6 +257,7 @@ module Upstate
         elsif [401, 403, 404].include?(status)
           set_mode(:off) if Upstate::Rails.config.errors_mode == :auto
           set_sampling({})
+          set_requests({})
           Tracing.apply(nil)
           answered!(false) if Upstate::Rails.config.errors_mode == :auto
           @failures = 0
@@ -269,6 +277,11 @@ module Upstate
         @mode = mode
         Reporter.instance.discard! if mode == :off && previous != :off
         Reporter.instance.resume! if mode != :off && previous == :off
+      end
+
+      def set_requests(body)
+        @requests = body["requests"] == true && body["errors"] != "off"
+        Requests.instance.clear unless @requests
       end
 
       def set_sampling(body)

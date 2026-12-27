@@ -38,9 +38,12 @@ module Upstate
       # true shows more query text in traces. Upstate's project setting can turn it on too; either
       # one is enough. Literal values are still replaced.
       attr_writer :trace_more_query_text
+      # false keeps request numbers out of reports, whatever Upstate says. UPSTATE_REQUESTS=0 too.
+      attr_writer :requests
 
       def initialize
         @trace = nil
+        @requests = nil
         @trace_rate_floor = 0.0
         @trace_propagate_hosts = []
         @trace_service = nil
@@ -77,6 +80,13 @@ module Upstate
         return @trace ? true : false unless @trace.nil?
 
         !FALSY.include?(ENV["UPSTATE_TRACE"].to_s.strip.downcase)
+      end
+
+      def requests_enabled?
+        return false if @requests == false
+
+        value = ENV["UPSTATE_REQUESTS"] # read per request: nothing is built when it is unset
+        value.nil? || !FALSY.include?(value.strip.downcase)
       end
 
       def trace_more_query_text?
