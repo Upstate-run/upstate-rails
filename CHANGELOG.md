@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.0
+
+- Each process now tells Upstate its type, your app version and when it started, with the settings check it already makes, so Upstate can confirm a deploy even while a process is idle. Set `UPSTATE_ROLE` to name your own workers.
+- A process is named to Upstate only once it has run for a minute, and never from a console, `rails runner` or a Rake task, so a short command no longer counts as part of your app.
+
 ## 0.13.0
 
 - Apps that do not run behind kamal-proxy now send request counts, server errors and response times per route pattern, shown in Upstate as reported by the app. Needs Error reporting on. Switch it off with `config.upstate.requests = false` or `UPSTATE_REQUESTS=0`.

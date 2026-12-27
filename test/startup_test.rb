@@ -254,8 +254,8 @@ class StartupTest < Minitest::Test
 
   # A real process: boots, fails and exits before the first check is due.
   def test_a_process_that_raises_right_after_boot_is_reported
-    assert_equal ["GET /ingest/v1/app-reports/settings?process=web", "POST /ingest/v1/app-reports"], run_boot_crash("details").map(&:first)
-    assert_equal ["GET /ingest/v1/app-reports/settings?process=web"], run_boot_crash("off").map(&:first)
+    assert_equal ["GET /ingest/v1/app-reports/settings", "POST /ingest/v1/app-reports"], run_boot_crash("details").map(&:first)
+    assert_equal ["GET /ingest/v1/app-reports/settings"], run_boot_crash("off").map(&:first)
   end
 
   private

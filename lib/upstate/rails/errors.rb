@@ -32,6 +32,7 @@ module Upstate
         def call(env)
           # A forked web worker inherits no settings thread: restart it from the request path.
           Settings.instance.ensure_polling if Errors.possible?
+          Running.served!
           script_name = env["SCRIPT_NAME"] # routing to a mount changes it
           started = Requests.start(env["PATH_INFO"])
           generation = Requests.instance.generation if started

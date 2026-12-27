@@ -29,6 +29,7 @@ module Upstate
     # * 401, 403 and 404 (an older Upstate without this endpoint, or a token it does not know yet)
     #   leave the answer `:off` and ask again after 15 minutes.
     # * A push answered 403 `reporting_disabled` turns the answer off until the next check.
+    # * The request names the process, its version and when it started (`Running`).
     #
     # The token is sent only as the bearer. Nothing from the answer is logged.
     class Settings
@@ -214,16 +215,32 @@ module Upstate
       end
 
       def run
+        early_at = early_deadline
         pause(@first_check)
         until @stopped
+          early_at = nil if Running.uptime >= Running::AFTER # this check can name the process
           # `upstate:verify` asks nothing, even if the app booted this thread first. An app that
           # forces errors on still asks, for the sampling level only; one that turns it off never does.
           asking = Upstate::Rails.config.errors_mode != :off && !Upstate::Rails.verifying? && !Settings.verify_task?
           delay = asking ? check! : nil
-          pause(delay || Settings.jitter(@check_after))
+          pause(within(delay || Settings.jitter(@check_after), early_at))
         end
       rescue StandardError
         nil
+      end
+
+      # When a process under a minute old should check again to name itself (`Running`), so a
+      # deploy need not wait a full interval for it. Fixed before the first request, and kept
+      # until a check starts with the process old enough. A forked child has its own thread and
+      # so its own.
+      def early_deadline
+        wait = Running.early_check_in
+        wait && (monotonic + wait)
+      end
+
+      # `delay`, cut short where the early check comes first.
+      def within(delay, early_at)
+        early_at ? [delay, [early_at - monotonic, 0].max].min : delay
       end
 
       # Waits for the next check. What was held too long is freed before sleeping: on the way,
@@ -308,7 +325,7 @@ module Upstate
         return nil if token.empty?
 
         uri = URI.join(Upstate::Rails.config.url, PATH)
-        name = Upstate::Rails.config.process_name
+        name = Running.process
         uri.query = URI.encode_www_form(process: name) if name
         http = Net::HTTP.new(uri.host, uri.port)
         http.use_ssl = uri.scheme == "https"
@@ -318,6 +335,7 @@ module Upstate
         request["Authorization"] = "Bearer #{token}"
         request["Accept"] = "application/json"
         request["User-Agent"] = "upstate-rails/#{Upstate::Rails::VERSION}"
+        Running.headers.each { |header, value| request[header] = value }
         response = http.request(request)
         parsed = begin
           JSON.parse(response.body.to_s[0, 8192])

@@ -31,7 +31,9 @@ Off until you turn it on in Upstate. Your app captures, queues and sends nothing
 1. Upgrade to `upstate-rails` 0.9.1 or later and set `UPSTATE_HEALTH_TOKEN`.
 2. In Upstate, turn on **Error reporting** for the environment (project Settings, owner or admin).
 
-Within about five minutes your app starts sending. It asks Upstate in the background (`GET /ingest/v1/app-reports/settings`, with the health token and the process's role, such as `web`) after boot and then about every five minutes, so turning it off in Upstate stops capture within the same time. Nothing waits on that request.
+Within about five minutes your app starts sending. It asks Upstate in the background (`GET /ingest/v1/app-reports/settings`, with the health token and, once the process has run for a minute, its role, such as `web`) after boot and then about every five minutes, so turning it off in Upstate stops capture within the same time. Nothing waits on that request.
+
+From a process that has run for a minute, that request also carries the process type, your app version and when the process started, even when Error reporting is off in Upstate, so a deploy can be confirmed while a process is idle. The type is `UPSTATE_ROLE` if you set it, `job` for Sidekiq, GoodJob and Solid Queue processes, and `web` for a process that has served a request. A console, `rails runner` or a Rake task sends none of it, and `UPSTATE_ERRORS=0` stops the request.
 
 Just after boot the app does not yet know whether error reporting is on. It holds up to 20 errors (64 KB) in memory, with secrets already masked, and sends them when Upstate says it is on. They are thrown away if it says off, or if there is no answer within 30 seconds. A process that exits during that time asks once before it goes, within the two seconds it spends sending at exit; a process that is killed, or that fails before Rails has finished booting, reports nothing.
 

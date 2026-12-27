@@ -30,6 +30,11 @@ module Upstate
       MAX_HELD_BYTES = 64 * 1024
       EXIT_WAIT = 2 # seconds the exit-time flush may take
 
+      # The app version reports and settings checks name.
+      def self.app_version
+        VERSION_ENV.map { |k| ENV[k] }.find { |v| !v.to_s.strip.empty? }&.strip.to_s.then { |v| v.empty? ? "unknown" : v[0, 128] }
+      end
+
       def self.instance
         @instance ||= new
       end
@@ -501,9 +506,7 @@ module Upstate
 
       VERSION_ENV = %w[UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION].freeze
 
-      def app_version
-        VERSION_ENV.map { |k| ENV[k] }.find { |v| !v.to_s.strip.empty? }&.strip.to_s.then { |v| v.empty? ? "unknown" : v[0, 128] }
-      end
+      def app_version = self.class.app_version
 
       Result = Struct.new(:retry, :sent)
 
