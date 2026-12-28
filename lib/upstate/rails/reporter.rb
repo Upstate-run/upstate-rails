@@ -484,7 +484,10 @@ module Upstate
           "reporter" => {"name" => "upstate-rails", "version" => Upstate::Rails::VERSION},
           "hostname" => hostname,
           "version" => app_version,
-          "role" => Upstate::Rails.config.role
+          "role" => Upstate::Rails.config.role,
+          # What Upstate counts as part of the app, by the same rule as the settings check;
+          # nil means this process does not count. `role` only attributes what is sent.
+          "process" => Running.process
         }
         payload["errors"] = batch unless batch.empty?
         unless job_runs.empty?

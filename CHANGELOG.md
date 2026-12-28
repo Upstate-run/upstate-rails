@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1
+
+- A console, `rails runner`, Rake task or short command that reports an error no longer counts as part of your app.
+
 ## 0.14.0
 
 - Each process now tells Upstate its type, your app version and when it started, with the settings check it already makes, so Upstate can confirm a deploy even while a process is idle. Set `UPSTATE_ROLE` to name your own workers.

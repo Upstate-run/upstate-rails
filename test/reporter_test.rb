@@ -50,6 +50,25 @@ class ReporterTest < Minitest::Test
     refute body.key?("job_runs")
   end
 
+  # A pushed report counts its process by the same rule as the settings check.
+  def test_the_body_counts_no_process_for_a_young_or_one_off_command
+    running = Upstate::Rails::Running
+    [[10, false, nil], [120, true, nil], [120, false, "migration"]].each do |age, one_off, expected|
+      @calls.clear
+      Upstate::Rails.config.role = "migration"
+      running.stub(:uptime, age) do
+        running.stub(:one_off?, one_off) do
+          @reporter.enqueue(item)
+          assert_equal 1, @reporter.flush
+        end
+      end
+      body = @calls.first
+      assert body.key?("process")
+      expected ? assert_equal(expected, body["process"]) : assert_nil(body["process"])
+      assert_equal "migration", body["role"]
+    end
+  end
+
   def test_body_version_follows_the_documented_order
     names = %w[UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION]
     names.each_with_index do |name, i|
