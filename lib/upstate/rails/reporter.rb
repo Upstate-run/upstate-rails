@@ -18,6 +18,7 @@ module Upstate
       INTERVAL = 10 # seconds between batches
       BATCH_ITEMS = 50
       MAX_QUEUE = 500
+      RUN_KEYS = %w[run_id attempt max_attempts retry_in].freeze
       MAX_PER_MINUTE = 200 # new errors queued per minute per process; repeats of a queued error still count
       MAX_COUNT = 1_000_000 # the contract's ceiling for errors[].count
       KEY_FRAMES = 3 # top in-app frames that identify "the same error"
@@ -88,6 +89,40 @@ module Upstate
         false
       end
 
+      # What became of a failed job run. Queued apart from errors, at most MAX_QUEUE, the oldest
+      # dropped and counted. Before Upstate's first answer it is held with the held errors, and
+      # sent or thrown away with them. Never blocks on the network, never raises.
+      #
+      # `generation:` as for `enqueue`.
+      def job_outcome(item, generation: nil)
+        return false if paused?
+
+        @mutex.synchronize do
+          reset_state if @pid != Process.pid
+          if Errors.holding?
+            if @held_outcomes.size >= MAX_QUEUE
+              @held_outcomes.shift
+              @held_outcomes_dropped += 1
+            end
+            @held_outcomes << item
+          else
+            return false if generation && generation != @generation
+            return false unless Errors.enabled?
+
+            if @outcomes.size >= MAX_QUEUE
+              @outcomes.shift
+              @outcomes_dropped += 1
+            end
+            # With how many errors had been queued: it goes once those have left the queue.
+            @outcomes << [@appended, item]
+            ensure_thread
+          end
+        end
+        true
+      rescue StandardError
+        false
+      end
+
       # Keeps one error from before Upstate's first answer, apart from the queue: nothing held is
       # ever sent from here. A repeat adds to the count; past either limit a new error is dropped
       # and counted, so the first ones after boot are kept. Returns :answered, holding nothing,
@@ -99,6 +134,10 @@ module Upstate
           return false unless Settings.instance.hold_remaining > 0
 
           key = coalesce_key(item)
+          # With no slot left, another run of a held error is counted with it, without its run.
+          if !@held[key] && @held.size >= MAX_HELD && (found = held_like(item))
+            key, item = found
+          end
           if (held = @held[key])
             held["count"] = [item_count(held) + item_count(item), MAX_COUNT].min
             return true
@@ -126,12 +165,16 @@ module Upstate
           yield if block_given?
           held = @held.values
           dropped = @held_dropped
+          outcomes = @held_outcomes
+          outcomes_dropped = @held_outcomes_dropped
           clear_held
           # An `off` since the answer has discarded, or will once this lock is free.
-          next unless on && Settings.instance.mode != :off && !@halted && !held.empty?
+          next unless on && Settings.instance.mode != :off && !@halted && !(held.empty? && outcomes.empty?)
 
           held.each { |item| insert(item) }
           @dropped += dropped
+          @outcomes.concat(outcomes.map { |item| [@appended, item] })
+          @outcomes_dropped += outcomes_dropped
           @released = true
           @send_now = true
           ensure_thread
@@ -159,6 +202,9 @@ module Upstate
         @mutex.synchronize do
           @queue.clear
           @index.clear
+          @run_bases.clear
+          @outcomes.clear
+          @outcomes_dropped = 0
           @pending = nil
           Tracing.discard!
           Requests.instance.clear
@@ -228,9 +274,10 @@ module Upstate
             requests = requests_payload
             trace_gen = Tracing.generation
             trace = Tracing.take_section
-            return sent if batch.empty? && job_runs.empty? && dropped.zero? && performance.nil? && trace.nil? && requests.nil?
+            outcomes, outcomes_dropped = take_outcomes
+            return sent if batch.empty? && job_runs.empty? && outcomes.empty? && dropped.zero? && performance.nil? && trace.nil? && requests.nil?
 
-            parts = build_parts(batch, job_runs, dropped, performance, trace, trace_gen, requests)
+            parts = build_parts(batch, job_runs, dropped, performance, trace, trace_gen, requests, outcomes, outcomes_dropped)
           end
           @pending = nil
           result = deliver(parts, generation)
@@ -257,8 +304,8 @@ module Upstate
         held, released = @mutex.synchronize do
           # A forked child must not send what it inherited: the parent sends that.
           reset_state if @pid != Process.pid
-          clear_held unless @held.empty? || Errors.holding?
-          [!@held.empty?, @released]
+          clear_held unless nothing_held? || Errors.holding?
+          [!nothing_held?, @released]
         end
         return flush_aside_at_exit(ask: held) if held || released
         return if nothing_to_flush?
@@ -272,7 +319,7 @@ module Upstate
       private
 
       def nothing_to_flush?
-        paused? || !sending? || (@queue.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && requests_payload.nil? && !Requests.instance.claimed && !Tracing.pending?)
+        paused? || !sending? || (@queue.empty? && @outcomes.empty? && @pending.nil? && job_runs_payload.empty? && performance_payload.nil? && requests_payload.nil? && !Requests.instance.claimed && !Tracing.pending?)
       end
 
       # For a process that held errors. Still held: ask once. Released: the reporter thread may
@@ -292,18 +339,23 @@ module Upstate
       # minute limit, and a full queue loses its oldest. False when the error was dropped.
       def insert(item)
         key = coalesce_key(item)
-        if (queued = @index[key])
-          queued["count"] = [item_count(queued) + item_count(item), MAX_COUNT].min
-          return true
-        end
+        return count_with(@index[key], item) if @index[key]
+
         now = @clock.call.to_i / 60
         if @minute != now
           @minute = now
           @minute_count = 0
         end
         if (@minute_count += 1) > MAX_PER_MINUTE
-          @dropped += item_count(item)
-          return false
+          # Over the limit a job error gives up its run, so that it can be counted with its likes.
+          item = without_run(item)
+          key = coalesce_key(item)
+          return count_with(@index[key], item) if @index[key]
+
+          unless @run_bases.fetch(key, 0) > errors_gone
+            @dropped += item_count(item)
+            return false
+          end
         end
         if @queue.size >= MAX_QUEUE
           evicted = @queue.shift
@@ -311,20 +363,80 @@ module Upstate
           @dropped += item_count(evicted)
         end
         @queue << item
+        @appended += 1
         @index[key] = item
+        bare = without_run(item)
+        note_run_base(coalesce_key(bare)) unless bare.equal?(item)
         true
       end
+
+      # Errors that have left the queue. It is first in, first out, so the nth one queued is
+      # still in it while n is above this.
+      def errors_gone = @appended - @queue.size
+
+      # Per run-less key, the last queued error of a run. Entries for errors gone from the queue
+      # are cleared out once there are more than the queue holds.
+      def note_run_base(key)
+        @run_bases[key] = @appended
+        @run_bases.delete_if { |_, last| last <= errors_gone } if @run_bases.size > MAX_QUEUE
+      end
+
+      def count_with(queued, item)
+        queued["count"] = [item_count(queued) + item_count(item), MAX_COUNT].min
+        true
+      end
+
+      def without_run(item)
+        context = item["context"]
+        return item unless context.is_a?(Hash) && context["run_id"]
+
+        item.merge("context" => context.except(*RUN_KEYS))
+      end
+
+      # The held error that is the same as `item` but for its run, stripped of it: [key, item].
+      def held_like(item)
+        bare = without_run(item)
+        key = coalesce_key(bare)
+        # A count already kept without a run is the one to add to.
+        return [key, bare] if @held[key]
+
+        old, held = @held.find { |_, other| coalesce_key(without_run(other)) == key }
+        return unless held
+
+        @held.delete(old)
+        @held[key] = without_run(held)
+        [key, bare]
+      end
+
+      # An outcome goes once the errors queued before it have, so none is sent ahead of its own.
+      def take_outcomes
+        @mutex.synchronize do
+          taken = []
+          taken << @outcomes.shift.last while taken.size < BATCH_ITEMS && @outcomes.first && @outcomes.first.first <= errors_gone
+          dropped = @outcomes_dropped
+          @outcomes_dropped = 0
+          [taken, dropped]
+        end
+      end
+
+      def nothing_held? = @held.empty? && @held_outcomes.empty?
 
       def clear_held
         @held = {}
         @held_bytes = 0
         @held_dropped = 0
+        @held_outcomes = []
+        @held_outcomes_dropped = 0
       end
 
       def reset_state
         @pid = Process.pid
         @queue = []
         @index = {}
+        @run_bases = {}
+        @appended = 0
+        @outcomes = []
+        @outcomes_dropped = 0
         @dropped = 0
         @skipped_job_names = 0
         @minute = nil
@@ -381,6 +493,7 @@ module Upstate
         @mutex.synchronize do
           batch = @queue.shift(BATCH_ITEMS)
           batch.each { |item| forget(item) }
+          @run_bases.clear if @queue.empty?
           [batch, @dropped]
         end
       end
@@ -395,7 +508,7 @@ module Upstate
         in_app = all.select { |f| f["in_app"] == true }
         frames = (in_app.empty? ? all : in_app).first(KEY_FRAMES)
         ctx = item["context"].is_a?(Hash) ? item["context"] : {}
-        [item["kind"], item["class"], item["message"], item["at"].to_s[0, 13], ctx["controller_action"], ctx["worker"], frames.map { |f| [f["path"], f["fn"] || f["label"], f["line"]] }]
+        [item["kind"], item["class"], item["message"], item["at"].to_s[0, 13], ctx["controller_action"], ctx["worker"], frames.map { |f| [f["path"], f["fn"] || f["label"], f["line"]] }, ctx["run_id"], ctx["attempt"]]
       end
 
       def item_count(item)
@@ -466,7 +579,7 @@ module Upstate
           Requests.instance.settle(claim[:requests][:through])
           return nil
         end
-        [{batch: [], job_runs: [], dropped: 0, performance: nil, trace: nil, requests: claim[:requests], id: claim[:id]}]
+        [{batch: [], job_runs: [], dropped: 0, performance: nil, trace: nil, requests: claim[:requests], id: claim[:id], outcomes: [], outcomes_dropped: 0}]
       end
 
       # Closed minutes of request numbers not yet accepted: {section:, through:} or nil.
@@ -493,7 +606,9 @@ module Upstate
         unless job_runs.empty?
           payload["job_runs"] = job_runs.map { |m| {"minute" => m[:minute], "items" => m[:items], "dropped" => m[:dropped]} }
         end
-        payload["dropped"] = {"errors" => dropped} if dropped > 0
+        payload["job_outcomes"] = part[:outcomes] unless Array(part[:outcomes]).empty?
+        lost = {"errors" => dropped, "job_outcomes" => part[:outcomes_dropped].to_i}.select { |_, n| n > 0 }
+        payload["dropped"] = lost unless lost.empty?
         payload["performance"] = part[:performance][:section] if part[:performance] && part[:performance][:section]
         payload["trace"] = part[:trace] if part[:trace]
         payload["requests"] = part[:requests][:section] if part[:requests]
@@ -517,14 +632,15 @@ module Upstate
 
       # Splits a batch that is too big for one request (once, in half; the job runs and the drop
       # count ride on the first half). Every part gets its own batch_id.
-      def build_parts(batch, job_runs, dropped, performance = nil, trace = nil, trace_gen = nil, requests = nil)
-        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, requests: requests, id: new_batch_id}
+      def build_parts(batch, job_runs, dropped, performance = nil, trace = nil, trace_gen = nil, requests = nil, outcomes = [], outcomes_dropped = 0)
+        part = {batch: batch, job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, requests: requests, id: new_batch_id, outcomes: outcomes, outcomes_dropped: outcomes_dropped}
         raw = JSON.generate(body(part))
         if (raw.bytesize > MAX_RAW_BYTES || gzip(raw).bytesize > MAX_WIRE_BYTES) && batch.size > 1
           half = batch.size / 2
           [
-            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, requests: requests, id: new_batch_id},
-            {batch: batch.drop(half), job_runs: [], dropped: 0, performance: nil, trace: nil, id: new_batch_id}
+            {batch: batch.first(half), job_runs: job_runs, dropped: dropped, performance: performance, trace: trace, trace_gen: trace_gen, requests: requests, id: new_batch_id, outcomes: [], outcomes_dropped: 0},
+            # Outcomes follow the last of the errors.
+            {batch: batch.drop(half), job_runs: [], dropped: 0, performance: nil, trace: nil, id: new_batch_id, outcomes: outcomes, outcomes_dropped: outcomes_dropped}
           ]
         else
           [part]
@@ -574,7 +690,7 @@ module Upstate
       # performance cursor is kept so those minutes are not collected again. A part that carried
       # nothing else is not sent, but its cursor still advances.
       def without_performance(part)
-        if part[:batch].empty? && part[:job_runs].empty? && part[:dropped].zero? && part[:trace].nil? && part[:requests].nil?
+        if part[:batch].empty? && part[:job_runs].empty? && Array(part[:outcomes]).empty? && part[:dropped].zero? && part[:trace].nil? && part[:requests].nil?
           advance_performance(part[:performance].merge(section: nil)) # nothing delivered: no quota is used
           return nil
         end
@@ -585,7 +701,7 @@ module Upstate
       # Tracing went off while a batch waited for a retry: its steps are not sent. What else it
       # carries goes out under the same batch_id; a part that carried nothing else is dropped.
       def without_trace(part)
-        return part.merge(trace: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !part[:dropped].zero? || part[:performance] || part[:requests]
+        return part.merge(trace: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !Array(part[:outcomes]).empty? || !part[:dropped].zero? || part[:performance] || part[:requests]
 
         nil
       end
@@ -594,7 +710,7 @@ module Upstate
       # request numbers were dropped and are not sent.
       # What else it carries goes out under the same batch_id; a part with nothing else is dropped.
       def without_requests(part)
-        return part.merge(requests: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !part[:dropped].zero? || part[:performance] || part[:trace]
+        return part.merge(requests: nil) if !part[:batch].empty? || !part[:job_runs].empty? || !Array(part[:outcomes]).empty? || !part[:dropped].zero? || part[:performance] || part[:trace]
 
         nil
       end

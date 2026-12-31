@@ -46,7 +46,7 @@ What an error report contains, and nothing else:
 - The exception class, the message after scrubbing (at most 1 KB), when it happened, and whether it came from a `request` or a `job`.
 - Backtrace frames: path relative to your app root (gem frames collapsed to `gem:<name>`), line number, method name, and whether it is your code. No source lines and no local variables.
 - For a request: the route template (`/posts/:id`, never the path), the HTTP method, the status, a user-agent class (`bot`, `browser`, `mobile` or `api_client`, never the raw string), the `Controller#action`, and the request id.
-- For a job: the job class and how long it waited in the queue. Never arguments, queue names or job ids.
+- For a job: the job class, how long it waited in the queue, Active Job's job id and the attempt number, and later, for a job that was retried or discarded, whether it succeeded or gave up. Never arguments or queue names.
 - This container's hostname, your app version (the first set of `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION`, `REVISION`), the reporter's name and version, and the process role.
 - In a worker role (not `web`), the same per-minute job-run counts and run-time buckets the health endpoint reports, so separate worker containers are counted. A web container keeps reporting them through the health endpoint.
 

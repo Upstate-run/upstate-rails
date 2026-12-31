@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.0
+
+- Upstate now shows whether a failed Active Job succeeded on a later attempt or gave up.
+- Job errors now include the job's id. Job arguments are still never sent.
+
 ## 0.14.1
 
 - A console, `rails runner`, Rake task or short command that reports an error no longer counts as part of your app.

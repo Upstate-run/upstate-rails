@@ -90,10 +90,14 @@ module Upstate
 
           @installed = true
           ::Rails.error.subscribe(Subscriber.new) if ::Rails.respond_to?(:error)
+          ActiveSupport.on_load(:active_job) { prepend Upstate::Rails::JobRetries::JobMeta }
           %w[enqueue_retry retry_stopped discard].each do |name|
             ActiveSupport::Notifications.subscribe("#{name}.active_job") do |event|
               payload = event.payload
-              capture(payload[:error], kind: "job", job: payload[:job]) if payload[:error]
+              next unless payload[:error]
+
+              capture(payload[:error], kind: "job", job: payload[:job], counted: true, wait: payload[:wait])
+              JobRetries.giving_up(payload[:job], payload[:error]) unless name == "enqueue_retry"
             rescue StandardError
               nil
             end
@@ -108,6 +112,7 @@ module Upstate
             payload = event.payload
             error = payload[:exception_object]
             capture(error, kind: "job", job: payload[:job]) if error
+            JobRetries.performed(payload[:job], payload) if payload[:job]
             # A forked worker inherits no thread: (re)start it from the job path.
             Reporter.instance.start if Upstate::Rails.config.role != "web"
             Settings.instance.ensure_polling if possible?
@@ -117,7 +122,7 @@ module Upstate
         end
 
         # Returns true when an item was queued. Never raises.
-        def capture(error, kind:, env: nil, job: nil)
+        def capture(error, kind:, env: nil, job: nil, counted: false, wait: nil)
           generation = Reporter.instance.generation
           on = enabled?
           return false unless (on || holding?) && error.is_a?(Exception)
@@ -125,7 +130,7 @@ module Upstate
           return false if Reporter.instance.paused?
           return false unless first_sighting?(error)
 
-          item = build(error, kind, env, job)
+          item = build(error, kind, env, job, counted: counted, wait: wait)
           return Reporter.instance.enqueue(item, generation: generation) if on
           return false unless Reporter.instance.hold(item) == :answered
 
@@ -147,7 +152,7 @@ module Upstate
           false
         end
 
-        def build(error, kind, env, job)
+        def build(error, kind, env, job, counted: false, wait: nil)
           item = {
             "kind" => kind,
             "class" => Scrubber.short(error.class.name || "Exception"),
@@ -155,7 +160,7 @@ module Upstate
             "at" => Time.now.utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "frames" => Scrubber.frames(error)
           }
-          context = job ? job_context(job) : request_context(env, error)
+          context = job ? job_context(job).merge(JobRetries.context(job, counted: counted, wait: wait)) : request_context(env, error)
           context = trim_context(context)
           item["context"] = context unless context.empty?
           item
@@ -183,8 +188,8 @@ module Upstate
           {}
         end
 
-        # Job context: the job class as `worker`, and how long it waited. Never arguments, queue
-        # names or job ids.
+        # Job context: the job class as `worker`, and how long it waited. `JobRetries` adds the
+        # run. Never arguments or queue names.
         def job_context(job)
           ctx = {}
           worker = Scrubber.job_name(job.class.name)

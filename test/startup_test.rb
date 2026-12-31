@@ -121,6 +121,49 @@ class StartupTest < Minitest::Test
     assert_equal ["early"], messages
   end
 
+  def test_job_outcomes_wait_for_the_answer_with_the_held_errors
+    capture("early")
+    reporter.job_outcome(outcome("run-1"))
+    # The reporter thread's tick while nothing may be sent yet.
+    reporter.discard!
+    reporter.flush
+    assert_empty @sent
+
+    @answer = answer("counts")
+    check!
+    reporter.flush
+    assert_equal ["early"], messages
+    assert_equal ["run-1"], run_ids
+  end
+
+  def test_a_job_outcome_alone_is_sent_on_the_answer
+    reporter.job_outcome(outcome("run-1"))
+    check!
+    reporter.flush
+    assert_equal ["run-1"], run_ids
+  end
+
+  def test_held_job_outcomes_go_on_an_off_answer_or_after_the_wait
+    reporter.job_outcome(outcome("run-off"))
+    @answer = answer("off")
+    check!
+    @answer = answer("counts")
+    check!
+    reporter.flush
+    assert_empty run_ids
+
+    use_reporter
+    use_settings(hold_for: 0.05)
+    reporter.job_outcome(outcome("run-late"))
+    sleep 0.1
+    check!
+    reporter.flush
+    assert_empty run_ids
+  end
+
+  def outcome(run_id) = {"run_id" => run_id, "outcome" => "recovered", "attempt" => 2, "at" => "2026-12-30T00:00:00Z"}
+  def run_ids = @sent.flat_map { |body| body.fetch("job_outcomes", []) }.map { |o| o["run_id"] }
+
   def test_dropped_when_the_answer_is_not_known_in_time
     use_settings(hold_for: 0.05)
     capture("early")
@@ -152,6 +195,19 @@ class StartupTest < Minitest::Test
     assert_equal "error 0", messages.first
     assert_equal 2, @sent.first["errors"].first["count"]
     assert_equal({"errors" => 5}, @sent.first["dropped"])
+  end
+
+  def test_a_full_buffer_adds_to_the_count_already_kept_without_a_run
+    run = ->(message, id) { item(message).merge("context" => {"run_id" => id}) }
+    reporter.hold(run.call("same", "r1"))
+    reporter.hold(run.call("same", "r2"))
+    18.times { |n| reporter.hold(item("error #{n}")) }
+    3.times { |n| reporter.hold(run.call("same", "r#{n + 3}")) }
+    check!
+    reporter.flush
+
+    counts = @sent.first["errors"].select { |e| e["message"] == "same" }.map { |e| e["count"] || 1 }
+    assert_equal 5, counts.sum
   end
 
   def test_at_most_64_kilobytes
